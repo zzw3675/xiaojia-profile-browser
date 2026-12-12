@@ -48,8 +48,9 @@
 分享链接(含 Reality、WS/gRPC/HTTPUpgrade 传输、hy2 的 salamander
 混淆与端口跳跃)。Chrome 只认 HTTP/SOCKS5,所以需要一个转换核心:
 
-1. 拿核心(本工具不打包核心二进制),二选一:
-   - **一键下载(推荐)**:打开「设置」,点「一键下载 sing-box 核心」。
+1. 拿核心:**试用包已自带 sing-box 核心(官方 v1.14.9,放 `bin/`),开箱可用,不用下载。**
+   源码仓库不含核心二进制。从源码运行时二选一:
+   - **一键下载**:打开「设置」,点「一键下载 sing-box 核心」(试用包里保留作更新/修复用)。
      从 sing-box 官方 GitHub 下载固定版本,校验 SHA256 通过才解压到
      `bin/`;直连不通会自动试本机 2080 / 7890 代理端口。
    - 手动下载:[sing-box](https://github.com/SagerNet/sing-box/releases)
@@ -73,7 +74,7 @@ data/
   profiles/<id>/    每个环境的浏览器配置目录(Cookie/登录态在这里)
   cores/<id>.json   节点核心临时配置(含密钥,600,关环境即删)
   cores/<id>.log    核心日志(排障用)
-bin/                (可选)放 sing-box / xray 可执行文件
+bin/                sing-box / xray 可执行文件(试用包自带 sing-box,不进仓库)
 python/             (试用包自带)官方 embeddable Python,不进仓库
 ```
 

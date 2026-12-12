@@ -43,7 +43,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -1261,7 +1261,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <p class="hint" id="coreInfo"></p>
 <button type="button" class="btn" id="btnCoreDl" onclick="downloadCore()">一键下载 sing-box 核心(约 32MB,官方 GitHub,校验哈希)</button>
 <p class="hint" id="coreDlInfo"></p>
-<p class="hint">节点链接需要 sing-box 或 xray 核心转换(本工具不打包核心)。也可以手动下载:
+<p class="hint">节点链接需要 sing-box 或 xray 核心转换(试用包已自带 sing-box 核心,开箱可用;一键下载保留作更新/修复用)。也可以手动下载:
 下载:<a href="https://github.com/SagerNet/sing-box/releases" target="_blank" rel="noreferrer">sing-box</a>(支持全部协议,含 hysteria2)/
 <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noreferrer">xray</a>(不支持 hysteria2),
 把可执行文件放进本工具目录的 bin/ 文件夹即可,或在上面填路径。</p>
