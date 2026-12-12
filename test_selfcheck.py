@@ -182,6 +182,46 @@ def unit_tests():
     assert methods == ["Page.enable", "Page.addScriptToEvaluateOnNewDocument",
                        "Runtime.evaluate"], methods
     assert "🟢 [Hark-1] " in received[1]["params"]["source"]
+
+    # 旧数据迁移:单 node_link -> 节点列表第一项,备份生成,不重复迁移
+    import tempfile as _tf
+    mig_dir = Path(_tf.mkdtemp(prefix="xpb-mig-"))
+    old_file, old_data = app.PROFILES_FILE, app.DATA_DIR
+    try:
+        app.DATA_DIR = mig_dir
+        app.PROFILES_FILE = mig_dir / "profiles.json"
+        app.PROFILES_FILE.write_text(json.dumps({
+            "browser_path": "", "core_path": "", "profiles": [{
+                "id": "hark1old", "name": "Hark-1", "start_url": "hark.com",
+                "proxy": "", "node_link": FAKE_VLESS,
+                "node_name": "美国节点", "node_protocol": "vless"}]}),
+            encoding="utf-8")
+        store = app.load_store()
+        prof = store["profiles"][0]
+        assert len(prof["nodes"]) == 1 and prof["nodes"][0]["name"] == "美国节点"
+        assert prof["active_node_id"] == prof["nodes"][0]["id"]
+        assert prof["proxy_mode"] == "node" and prof["node_link"] == FAKE_VLESS
+        assert (mig_dir / "profiles.json.pre-multinode.bak").exists(), "迁移前备份没生成"
+        store2 = app.load_store()
+        assert len(store2["profiles"][0]["nodes"]) == 1, "重复迁移"
+        pub = app.public_profile(store2["profiles"][0])
+        assert pub["nodes"][0]["active"] and FAKE_UUID not in json.dumps(pub)
+    finally:
+        app.PROFILES_FILE, app.DATA_DIR = old_file, old_data
+    # 多节点增删:加两条、切当前、删当前回落第一条、删光回落直连
+    jp = "trojan://fakepass@jp.example.com:8443?sni=jp.example.com#日本备用"
+    mp = app.sanitize_profile({"name": "多节点", "proxy_mode": "node",
+                               "node_links": FAKE_VLESS + "\n" + jp})
+    assert len(mp["nodes"]) == 2 and mp["node_name"] == "美国节点"
+    mp = app.sanitize_profile({"active_node_id": mp["nodes"][1]["id"]}, existing=mp)
+    assert mp["node_name"] == "日本备用"
+    mp = app.sanitize_profile(
+        {"remove_node_ids": [mp["nodes"][1]["id"]]}, existing=mp)
+    assert len(mp["nodes"]) == 1 and mp["node_name"] == "美国节点"
+    mp = app.sanitize_profile(
+        {"proxy_mode": "node", "remove_node_ids": [mp["nodes"][0]["id"]]},
+        existing=mp)
+    assert mp["nodes"] == [] and mp["proxy_mode"] == "none" and not mp["node_link"]
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -193,8 +233,26 @@ def main():
     fake.write_text('#!/bin/sh\necho "$@" > "$(dirname "$0")/args.txt"\nsleep 30\n')
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
 
+    # 本地测速目标:generate_204 + 出口 IP 查询
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading as _threading
+    class _Target(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            if self.path.startswith("/generate_204"):
+                self.send_response(204); self.end_headers()
+            else:
+                body = b'{"ip": "1.2.3.4"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+    target_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Target)
+    _threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+    target_host = f"127.0.0.1:{target_srv.server_address[1]}"
     env = dict(os.environ, XPB_PORT=PORT, XPB_TOKEN=TOKEN, XPB_DATA_DIR=str(tmp / "data"),
-               XPB_NO_BROWSER="1")
+               XPB_NO_BROWSER="1", XPB_TEST_204_HOST=target_host,
+               XPB_TEST_IP_HOST=target_host)
     server = subprocess.Popen([sys.executable, str(HERE / "app.py")], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -243,13 +301,39 @@ def main():
         fake_core = tmp / "sing-box"
         fake_core.write_text(
             "#!/usr/bin/env python3\n"
-            "import json,socket,sys,time\n"
+            "import json,socket,struct,sys,threading\n"
             "cfg=json.load(open(sys.argv[sys.argv.index('-c')+1]))\n"
             "port=cfg['inbounds'][0]['listen_port']\n"
-            "s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
-            "s.bind(('127.0.0.1',port));s.listen(1)\n"
+            "srv=socket.socket();srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+            "srv.bind(('127.0.0.1',port));srv.listen(50)\n"
             "open(sys.argv[sys.argv.index('-c')+1]+'.port','w').write(str(port))\n"
-            "time.sleep(60)\n")
+            "def handle(c):\n"
+            "    try:\n"
+            "        c.recv(3);c.sendall(b'\\x05\\x00')\n"
+            "        head=c.recv(4);atyp=head[3]\n"
+            "        if atyp==1: host=socket.inet_ntoa(c.recv(4))\n"
+            "        elif atyp==3: host=c.recv(c.recv(1)[0]).decode()\n"
+            "        else: return\n"
+            "        tport=struct.unpack('>H',c.recv(2))[0]\n"
+            "        up=socket.create_connection((host,tport),timeout=5)\n"
+            "        c.sendall(b'\\x05\\x00\\x00\\x01\\x7f\\x00\\x00\\x01\\x00\\x00')\n"
+            "        def pump(a,b):\n"
+            "            try:\n"
+            "                while True:\n"
+            "                    d=a.recv(65536)\n"
+            "                    if not d: break\n"
+            "                    b.sendall(d)\n"
+            "            except OSError: pass\n"
+            "            finally:\n"
+            "                try: b.shutdown(socket.SHUT_WR)\n"
+            "                except OSError: pass\n"
+            "        threading.Thread(target=pump,args=(c,up),daemon=True).start()\n"
+            "        pump(up,c)\n"
+            "    except OSError: pass\n"
+            "    finally: c.close()\n"
+            "while True:\n"
+            "    conn,_=srv.accept()\n"
+            "    threading.Thread(target=handle,args=(conn,),daemon=True).start()\n")
         fake_core.chmod(fake_core.stat().st_mode | stat.S_IEXEC)
         call("POST", "/api/settings", {"core_path": str(fake_core)})
         assert call("GET", "/api/profiles")["core"]["type"] == "sing-box"
@@ -284,7 +368,93 @@ def main():
         probe = _sock.socket()
         assert probe.connect_ex(("127.0.0.1", int(core_port))) != 0, "核心进程没停"
         probe.close()
-        call("DELETE", f"/api/profiles/{np['id']}?wipe=1")
+
+        # ---- 多节点:加备用节点,运行中切换(同端口换上游)+ 测速
+        jp_link = "trojan://fakepass@jp.example.com:8443?sni=jp.example.com#日本备用"
+        call("PUT", f"/api/profiles/{np['id']}",
+             {"proxy_mode": "node", "node_links": jp_link})
+        prof = call("GET", "/api/profiles")["profiles"][0]
+        assert len(prof["nodes"]) == 2 and prof["node_name"] == "美国节点", prof
+        jp_id = [n["id"] for n in prof["nodes"] if n["name"] == "日本备用"][0]
+        call("POST", f"/api/profiles/{np['id']}/launch", {})
+        time.sleep(0.8)
+        port_before = (tmp / "data" / "cores" / f"{np['id']}.json.port").read_text()
+        sw = call("POST", f"/api/profiles/{np['id']}/switch-node",
+                  {"node_id": jp_id})
+        assert sw["live"] is True and sw["profile"]["node_name"] == "日本备用", sw
+        cfg_now = json.loads(core_cfg.read_text())
+        assert cfg_now["outbounds"][0]["server"] == "jp.example.com", cfg_now
+        port_after = (tmp / "data" / "cores" / f"{np['id']}.json.port").read_text()
+        assert port_after == port_before, "切换后本地端口应不变"
+        assert call("GET", "/api/profiles")["profiles"][0]["running"] is True
+        # 测速(经假核心 SOCKS 转发到本地目标)
+        tr = call("POST", f"/api/profiles/{np['id']}/test-node", {})
+        assert tr["result"]["ok"] is True, tr
+        assert tr["result"]["exit_ip"] == "1.2.3.4", tr
+        assert tr["result"]["latency_ms"] is not None
+        assert FAKE_UUID not in json.dumps(tr), "测速结果漏了密钥"
+        call("POST", f"/api/profiles/{np['id']}/stop", {})
+        time.sleep(0.5)
+        # ---- 复制环境(连登录态)+ 分组一键全开全关
+        marker = tmp / "data" / "profiles" / np["id"] / "marker.txt"
+        marker.write_text("login-state")
+        clone = call("POST", f"/api/profiles/{np['id']}/clone",
+                     {"copy_data": True})["profile"]
+        assert clone["name"].endswith("副本") and clone["id"] != np["id"]
+        assert len(clone["nodes"]) == 2
+        assert (tmp / "data" / "profiles" / clone["id"] / "marker.txt").exists()
+        fresh = call("POST", f"/api/profiles/{np['id']}/clone",
+                     {"copy_data": False})["profile"]
+        assert not (tmp / "data" / "profiles" / fresh["id"] / "marker.txt").exists()
+        call("DELETE", f"/api/profiles/{fresh['id']}?wipe=1")
+        for pid in (np["id"], clone["id"]):
+            call("PUT", f"/api/profiles/{pid}", {"group": "Hark组"})
+        ga = call("POST", "/api/groups/action",
+                  {"group": "Hark组", "action": "launch"})
+        assert len(ga["results"]) == 2 and all(r["ok"] for r in ga["results"]), ga
+        time.sleep(0.8)
+        assert all(p["running"] for p in call("GET", "/api/profiles")["profiles"])
+        ga = call("POST", "/api/groups/action",
+                  {"group": "Hark组", "action": "stop"})
+        assert all(r["ok"] for r in ga["results"]), ga
+        time.sleep(0.5)
+        assert not any(p["running"] for p in call("GET", "/api/profiles")["profiles"])
+        # ---- 备份导出/导入 + 路径穿越拒绝
+        import io as _io
+        import zipfile as _zip
+        import urllib.error as _uerr
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/backup/export",
+            headers={"X-XPB-Token": TOKEN})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            backup_bytes = r.read()
+        zf = _zip.ZipFile(_io.BytesIO(backup_bytes))
+        assert "profiles.json" in zf.namelist()
+        assert any(n.endswith("marker.txt") for n in zf.namelist())
+        def import_zip(data):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/api/backup/import", method="POST",
+                data=data, headers={"X-XPB-Token": TOKEN,
+                                    "Content-Type": "application/zip"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except _uerr.HTTPError as e:
+                return e.code, json.loads(e.read())
+        code, out = import_zip(backup_bytes)
+        assert code == 200 and out["imported"] == 2, out
+        names = [p["name"] for p in call("GET", "/api/profiles")["profiles"]]
+        assert any(n.endswith("(导入)") for n in names), names
+        evil = _io.BytesIO()
+        with _zip.ZipFile(evil, "w") as ez:
+            ez.writestr("profiles.json", '{"profiles": []}')
+            ez.writestr("../evil.txt", "x")
+        code, out = import_zip(evil.getvalue())
+        assert code == 400, out
+        assert not (tmp / "evil.txt").exists()
+        for p in call("GET", "/api/profiles")["profiles"]:
+            call("DELETE", f"/api/profiles/{p['id']}?wipe=1")
+        assert call("GET", "/api/profiles")["profiles"] == []
 
         # ---- 批量导入:2 条好 + 1 条坏
         imp = call("POST", "/api/profiles/import", {"links":
@@ -295,7 +465,7 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # 安全:无令牌 / 坏 Origin / 坏 Host 都必须 403(防任意网页跨站调用)
-        import urllib.error
+        import urllib.error as _uerr2
         def raw(headers):
             req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/profiles",
                                          method="POST", data=b"{}",
@@ -303,7 +473,7 @@ def main():
             try:
                 urllib.request.urlopen(req, timeout=5)
                 return 200
-            except urllib.error.HTTPError as e:
+            except _uerr2.HTTPError as e:
                 return e.code
         assert raw({}) == 403, "无令牌应 403"
         assert raw({"X-XPB-Token": TOKEN, "Origin": "https://evil.example"}) == 403, "坏 Origin 应 403"
@@ -315,7 +485,7 @@ def main():
         try:
             urllib.request.urlopen(req, timeout=5)
             raise AssertionError("选择器接口无令牌应 403")
-        except urllib.error.HTTPError as e:
+        except _uerr2.HTTPError as e:
             assert e.code == 403
         # 保存浏览器路径后列表回显种类
         call("POST", "/api/settings", {"browser_path": r"C:\Program Files\Google\Chrome\Application\chrome.exe"})

@@ -43,7 +43,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -102,11 +102,118 @@ def assign_color(store, profile):
 
 
 # ---------------------------------------------------------------- 数据层
+def _node_entry(link):
+    node = parse_node_link(link)  # 非法抛 ValueError
+    return {"id": uuid.uuid4().hex[:10], "link": link,
+            "name": node["name"], "protocol": node["protocol"]}
+
+
+def active_node(p):
+    """环境当前使用的节点条目(没有返回 None)。"""
+    nodes = p.get("nodes") or []
+    for n in nodes:
+        if n.get("id") == p.get("active_node_id"):
+            return n
+    return nodes[0] if nodes else None
+
+
+def proxy_mode_of(p):
+    mode = str(p.get("proxy_mode", "")).strip().lower()
+    if mode in ("none", "manual", "node"):
+        return mode
+    if p.get("nodes") or p.get("node_link"):
+        return "node"
+    return "manual" if p.get("proxy") else "none"
+
+
+def _sync_node_fields(p):
+    """把 nodes/active 同步到旧字段 node_link/node_name/node_protocol,
+    保证旧版代码/数据互认;出口不是节点模式时 node_link 置空。"""
+    nodes = p.get("nodes") or []
+    act = active_node(p)
+    if act and act.get("id") != p.get("active_node_id"):
+        p["active_node_id"] = act["id"]
+    if not nodes:
+        p["active_node_id"] = ""
+    if proxy_mode_of(p) == "node" and act:
+        p["node_link"] = act["link"]
+        p["node_name"] = act.get("name", "")
+        p["node_protocol"] = act.get("protocol", "")
+    else:
+        p["node_link"] = ""
+        p["node_name"] = act.get("name", "") if act else ""
+        p["node_protocol"] = act.get("protocol", "") if act else ""
+
+
+def migrate_profile_nodes(p):
+    """旧版单节点(node_link)迁移成节点列表第一项。返回是否改动。"""
+    changed = False
+    nodes = p.get("nodes")
+    if not isinstance(nodes, list):
+        nodes = []
+        p["nodes"] = nodes
+        changed = True
+    clean = []
+    for n in nodes:
+        if isinstance(n, dict) and str(n.get("link", "")).strip():
+            entry = {"id": str(n.get("id") or uuid.uuid4().hex[:10]),
+                     "link": str(n["link"]).strip(),
+                     "name": str(n.get("name", "")),
+                     "protocol": str(n.get("protocol", ""))}
+            if not entry["protocol"]:
+                try:
+                    parsed = parse_node_link(entry["link"])
+                    entry["name"], entry["protocol"] = parsed["name"], parsed["protocol"]
+                except ValueError:
+                    pass
+            clean.append(entry)
+    if clean != nodes:
+        p["nodes"] = nodes = clean
+        changed = True
+    legacy = str(p.get("node_link", "")).strip()
+    if legacy and all(n["link"] != legacy for n in nodes):
+        try:
+            nodes.insert(0, _node_entry(legacy))
+        except ValueError:
+            nodes.insert(0, {"id": uuid.uuid4().hex[:10], "link": legacy,
+                             "name": str(p.get("node_name", "")),
+                             "protocol": str(p.get("node_protocol", ""))})
+        changed = True
+    if nodes and p.get("active_node_id") not in [n["id"] for n in nodes]:
+        # 旧数据当前节点就是 node_link 对应那条;找不到则用第一条
+        match = next((n for n in nodes if n["link"] == legacy), nodes[0])
+        p["active_node_id"] = match["id"]
+        changed = True
+    if "proxy_mode" not in p:
+        p["proxy_mode"] = proxy_mode_of(p)
+        changed = True
+    before = (p.get("node_link"), p.get("node_name"), p.get("node_protocol"))
+    _sync_node_fields(p)
+    if before != (p.get("node_link"), p.get("node_name"), p.get("node_protocol")):
+        changed = True
+    return changed
+
+
 def load_store():
     if PROFILES_FILE.exists():
         try:
             data = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict) and "profiles" in data:
+                migrated = False
+                for p in data.get("profiles", []):
+                    if isinstance(p, dict) and migrate_profile_nodes(p):
+                        migrated = True
+                if migrated:
+                    # 迁移前备份一份旧 profiles.json(只备一次,不覆盖)
+                    backup = PROFILES_FILE.with_name(
+                        PROFILES_FILE.name + ".pre-multinode.bak")
+                    if not backup.exists():
+                        try:
+                            shutil.copyfile(PROFILES_FILE, backup)
+                            _chmod_private(backup)
+                        except OSError:
+                            pass
+                    save_store(data)
                 return data
         except Exception:
             pass
@@ -131,55 +238,89 @@ def save_store(store):
 
 
 def sanitize_profile(raw, existing=None):
-    """整理环境字段。代理与节点链接二选一:
-    proxy_mode=none/manual/node 明确指定;不带 proxy_mode 时按传入字段推断
-    (传了非空 node_link 用节点,传了非空 proxy 用手填代理)。
-    节点链接非法抛 ValueError(不回显链接内容)。"""
+    """整理环境字段。出口三选一 proxy_mode=none/manual/node;
+    不带 proxy_mode 时按传入字段推断(传了节点链接用节点,传了 proxy 用手填)。
+    一环境可存多个节点(p["nodes"] 列表),active_node_id 是当前使用的那个:
+    - node_links:要新增的链接(列表,或多行字符串一行一个),重复的跳过
+    - node_link:旧版单链接字段,非空时作为新增并切为当前(兼容旧接口)
+    - remove_node_ids:要删除的节点 id 列表;删掉当前节点则自动切到剩下的第一条,
+      删光最后一个节点且出口是节点模式时回落为直连
+    - active_node_id:指定当前节点
+    切到直连/手填代理不清节点列表,切回来还在。节点链接非法抛 ValueError。"""
     p = dict(existing or {})
+    had_nodes = bool((existing or {}).get("nodes") or (existing or {}).get("node_link"))
+    migrate_profile_nodes(p)
     p["name"] = str(raw.get("name", p.get("name", "未命名环境"))).strip()[:60] or "未命名环境"
     p["start_url"] = str(raw.get("start_url", p.get("start_url", ""))).strip()
     p["lang"] = str(raw.get("lang", p.get("lang", ""))).strip()
     p["timezone"] = str(raw.get("timezone", p.get("timezone", ""))).strip()
     p["user_agent"] = str(raw.get("user_agent", p.get("user_agent", ""))).strip()
     p["note"] = str(raw.get("note", p.get("note", ""))).strip()[:200]
+    p["group"] = str(raw.get("group", p.get("group", ""))).strip()[:40]
     if "color" in raw:
         p["color"] = valid_color(raw.get("color"))
-
-    mode = str(raw.get("proxy_mode", "")).strip().lower()
-    new_link = str(raw.get("node_link", "")).strip() if "node_link" in raw else None
-    if mode == "none":
-        p["proxy"] = ""
-        p["node_link"] = ""
-    elif mode == "manual":
-        p["proxy"] = str(raw.get("proxy", "")).strip()
-        p["node_link"] = ""
-    elif mode == "node":
-        p["proxy"] = ""
-        if new_link:
-            p["node_link"] = new_link
-        elif not p.get("node_link"):
-            raise ValueError("选了节点链接模式,但没填节点链接")
-        # new_link 为空且已有节点:保留原节点(界面打码不回填)
-    elif new_link is not None:
-        p["node_link"] = new_link
-        if new_link:
-            p["proxy"] = ""
-        elif "proxy" in raw:
-            p["proxy"] = str(raw.get("proxy", "")).strip()
-    elif "proxy" in raw:
-        p["proxy"] = str(raw.get("proxy", "")).strip()
-        if p["proxy"]:
-            p["node_link"] = ""
     p.setdefault("proxy", "")
-    p.setdefault("node_link", "")
 
-    if p["node_link"]:
-        node = parse_node_link(p["node_link"])  # 非法抛 ValueError
-        p["node_name"] = node["name"]
-        p["node_protocol"] = node["protocol"]
-    else:
-        p["node_name"] = ""
-        p["node_protocol"] = ""
+    # ---- 节点列表增删
+    remove_ids = raw.get("remove_node_ids") or []
+    if isinstance(remove_ids, (list, tuple)):
+        remove = {str(x) for x in remove_ids}
+        if remove:
+            p["nodes"] = [n for n in p["nodes"] if n["id"] not in remove]
+    add_links = []
+    raw_links = raw.get("node_links")
+    if isinstance(raw_links, str):
+        add_links += [ln.strip() for ln in raw_links.splitlines()]
+    elif isinstance(raw_links, (list, tuple)):
+        add_links += [str(ln).strip() for ln in raw_links]
+    legacy_link = str(raw.get("node_link", "")).strip() if "node_link" in raw else ""
+    if legacy_link:
+        add_links.append(legacy_link)
+    added = []
+    for link in add_links:
+        if not link or link.startswith("#"):
+            continue
+        existing_entry = next((n for n in p["nodes"] if n["link"] == link), None)
+        if existing_entry:
+            added.append(existing_entry)
+            continue
+        entry = _node_entry(link)  # 非法抛 ValueError(不回显链接)
+        p["nodes"].append(entry)
+        added.append(entry)
+    if "active_node_id" in raw and str(raw.get("active_node_id") or ""):
+        wanted = str(raw["active_node_id"])
+        if wanted not in [n["id"] for n in p["nodes"]]:
+            raise ValueError("要切换的节点不存在")
+        p["active_node_id"] = wanted
+    elif legacy_link and added:
+        p["active_node_id"] = added[-1]["id"]
+    elif added and not active_node(p):
+        p["active_node_id"] = added[0]["id"]
+    if p["nodes"] and p.get("active_node_id") not in [n["id"] for n in p["nodes"]]:
+        p["active_node_id"] = p["nodes"][0]["id"]
+    if not p["nodes"]:
+        p["active_node_id"] = ""
+
+    # ---- 出口方式
+    mode = str(raw.get("proxy_mode", "")).strip().lower()
+    if mode not in ("none", "manual", "node"):
+        if added or legacy_link:
+            mode = "node"
+        elif "proxy" in raw and str(raw.get("proxy", "")).strip():
+            mode = "manual"
+        elif existing:
+            mode = proxy_mode_of(p)
+        else:
+            mode = "manual" if str(raw.get("proxy", "")).strip() else "none"
+    if "proxy" in raw:
+        p["proxy"] = str(raw.get("proxy", "")).strip()
+    if mode == "node" and not p["nodes"]:
+        if had_nodes:
+            mode = "none"  # 节点删光了:回落直连,不报错卡住保存
+        else:
+            raise ValueError("选了节点链接模式,但没填节点链接")
+    p["proxy_mode"] = mode
+    _sync_node_fields(p)
     if "id" not in p:
         p["id"] = uuid.uuid4().hex[:12]
         p["created_at"] = int(time.time())
@@ -188,10 +329,20 @@ def sanitize_profile(raw, existing=None):
 
 def public_profile(p, running=False):
     """给界面的环境表示:节点链接含密钥,绝不回显,只给协议与名称。"""
-    out = {k: v for k, v in p.items() if k != "node_link"}
-    out["has_node"] = bool(p.get("node_link"))
-    out.setdefault("node_name", "")
-    out.setdefault("node_protocol", "")
+    migrate_profile_nodes(p)
+    out = {k: v for k, v in p.items() if k not in ("node_link", "nodes")}
+    act = active_node(p)
+    out["proxy_mode"] = proxy_mode_of(p)
+    out["nodes"] = [{"id": n["id"], "name": n.get("name", ""),
+                     "protocol": n.get("protocol", ""),
+                     "active": bool(act and n["id"] == act["id"]),
+                     "last_test": n.get("last_test") or None}
+                    for n in p.get("nodes", [])]
+    out.setdefault("group", "")
+    out["active_node_id"] = act["id"] if act else ""
+    out["has_node"] = out["proxy_mode"] == "node" and bool(act)
+    out["node_name"] = act.get("name", "") if act else ""
+    out["node_protocol"] = act.get("protocol", "") if act else ""
     out["color"] = color_for(p)
     out["running"] = running
     return out
@@ -771,23 +922,25 @@ def start_core_download():
     return dict(_core_download)
 
 
-def start_core(store, profile, node):
-    """起本地核心进程,返回 (proc, 本地端口, 配置文件, 日志句柄)。"""
+def start_core(store, profile, node, local_port=None, tag=""):
+    """起本地核心进程,返回 (proc, 本地端口, 配置文件, 日志句柄)。
+    local_port 指定时复用该端口(运行中切换节点时浏览器代理地址不变)。"""
     core_type, core_path = detect_core(store)
     if not core_path:
         raise RuntimeError(CORE_DOWNLOAD_HINT)
     if not core_type:
         raise RuntimeError("认不出核心类型,请确认填的是 sing-box 或 xray 的可执行文件")
-    local_port = alloc_debug_port()
+    if not local_port:
+        local_port = alloc_debug_port()
     try:
         config = build_core_config(core_type, node, local_port)
     except ValueError as e:
         raise RuntimeError(str(e))
     CORES_DIR.mkdir(parents=True, exist_ok=True)
-    config_file = CORES_DIR / f"{profile['id']}.json"
+    config_file = CORES_DIR / f"{profile['id']}{tag}.json"
     config_file.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     _chmod_private(config_file)
-    log_file = CORES_DIR / f"{profile['id']}.log"
+    log_file = CORES_DIR / f"{profile['id']}{tag}.log"
     log_fh = open(log_file, "wb")
     _chmod_private(log_file)
     kwargs = {"stdout": log_fh, "stderr": subprocess.STDOUT}
@@ -895,10 +1048,13 @@ def launch_profile(store, profile):
         raise RuntimeError("这个环境已经在运行了")
     (PROFILES_ROOT / profile["id"]).mkdir(parents=True, exist_ok=True)
     entry = {"core_proc": None, "core_port": None, "core_config": None, "core_log": None}
-    effective_proxy = None
-    if profile.get("node_link"):
+    migrate_profile_nodes(profile)
+    mode = proxy_mode_of(profile)
+    effective_proxy = profile.get("proxy", "") if mode == "manual" else ""
+    act = active_node(profile)
+    if mode == "node" and act:
         try:
-            node = parse_node_link(profile["node_link"])
+            node = parse_node_link(act["link"])
         except ValueError as e:
             raise RuntimeError(str(e))
         core_proc, core_port, config_file, log_fh = start_core(store, profile, node)
@@ -927,6 +1083,173 @@ def launch_profile(store, profile):
     if profile.get("timezone"):
         threading.Thread(target=apply_timezone, args=(profile, debug_port), daemon=True).start()
     return cmd
+
+
+# ---------------------------------------------------------------- 节点测速
+# 测速目标:generate_204 测通断/延迟,ipify 查出口 IP。都经该节点核心的
+# 本地 SOCKS5 入站发出,不泄露节点链接。可经环境变量改目标(自检用)。
+TEST_204_HOST = os.environ.get("XPB_TEST_204_HOST", "www.gstatic.com")
+TEST_204_PATH = os.environ.get("XPB_TEST_204_PATH", "/generate_204")
+TEST_IP_HOST = os.environ.get("XPB_TEST_IP_HOST", "api.ipify.org")
+TEST_IP_PATH = os.environ.get("XPB_TEST_IP_PATH", "/?format=json")
+
+
+def _host_port(spec, default=80):
+    if ":" in spec:
+        host, _, port = spec.rpartition(":")
+        return host, int(port)
+    return spec, default
+
+
+def _socks5_http(socks_port, host_spec, path, timeout=6):
+    """经本地 SOCKS5 发一个 HTTP GET,返回 (状态码, body 文本)。"""
+    host, port = _host_port(host_spec)
+    with socket.create_connection(("127.0.0.1", socks_port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(b"\x05\x01\x00")
+        resp = sock.recv(2)
+        if resp != b"\x05\x00":
+            raise ConnectionError("SOCKS5 握手失败")
+        host_b = host.encode()
+        try:
+            addr = socket.inet_aton(host)
+            req = b"\x05\x01\x00\x01" + addr
+        except OSError:
+            req = b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b
+        req += struct.pack(">H", port)
+        sock.sendall(req)
+        head = sock.recv(4)
+        if len(head) < 4 or head[1] != 0:
+            raise ConnectionError("经节点连接目标失败")
+        atyp = head[3]
+        if atyp == 1:
+            sock.recv(4)
+        elif atyp == 3:
+            sock.recv(sock.recv(1)[0])
+        elif atyp == 4:
+            sock.recv(16)
+        sock.recv(2)
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host_spec}\r\n"
+                      "User-Agent: XiaojiaProfileBrowser\r\n"
+                      "Connection: close\r\n\r\n").encode())
+        data = b""
+        while len(data) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    text = data.decode("utf-8", "replace")
+    status = 0
+    m = re.match(r"HTTP/[\d.]+ (\d+)", text)
+    if m:
+        status = int(m.group(1))
+    body = text.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in text else ""
+    return status, body
+
+
+def test_node(store, profile, node_id="", timeout=6):
+    """测一个节点通断/延迟/出口 IP。运行中测当前节点直接用已有核心;
+    否则临时起一个核心测完即关。结果存回节点 last_test 并保存。"""
+    migrate_profile_nodes(profile)
+    target = None
+    if node_id:
+        target = next((n for n in profile["nodes"] if n["id"] == node_id), None)
+        if not target:
+            raise ValueError("要测速的节点不存在")
+    else:
+        target = active_node(profile)
+    if not target:
+        raise ValueError("这个环境还没有节点")
+    entry = _running.get(profile["id"])
+    use_existing = bool(entry and entry["proc"].poll() is None
+                        and entry.get("core_proc")
+                        and entry["core_proc"].poll() is None
+                        and active_node(profile)
+                        and active_node(profile)["id"] == target["id"])
+    temp_entry = None
+    if use_existing:
+        socks_port = entry["core_port"]
+    else:
+        node = parse_node_link(target["link"])
+        proc, socks_port, config_file, log_fh = start_core(
+            store, profile, node, tag=f"-test-{target['id']}")
+        temp_entry = {"core_proc": proc, "core_config": config_file,
+                      "core_log": log_fh}
+    result = {"ok": False, "latency_ms": None, "exit_ip": "",
+              "error": "", "at": int(time.time())}
+    try:
+        start = time.time()
+        status, _ = _socks5_http(socks_port, TEST_204_HOST, TEST_204_PATH, timeout)
+        result["latency_ms"] = int((time.time() - start) * 1000)
+        if status not in (200, 204):
+            raise ConnectionError(f"测速端点返回 {status}")
+        result["ok"] = True
+        try:
+            _, body = _socks5_http(socks_port, TEST_IP_HOST, TEST_IP_PATH, timeout)
+            m = re.search(r"\d{1,3}(?:\.\d{1,3}){3}", body)
+            if m:
+                result["exit_ip"] = m.group(0)
+        except Exception:
+            pass  # 出口 IP 查不到不影响通断结论
+    except Exception as e:
+        result["error"] = str(e)[:120] or e.__class__.__name__
+    finally:
+        if temp_entry:
+            _stop_core(temp_entry)
+    target["last_test"] = result
+    save_store(store)
+    return result
+
+
+def switch_node(store, profile, node_id):
+    """手动切换环境当前节点。未运行:下次启动生效。运行中且核心在跑:
+    同一本地端口重启核心换上游,浏览器窗口不用关,新连接走新节点。
+    新节点核心起不来则回滚旧节点并报错。返回 (live, message)。"""
+    migrate_profile_nodes(profile)
+    target = next((n for n in profile["nodes"] if n["id"] == node_id), None)
+    if not target:
+        raise ValueError("要切换的节点不存在")
+    old = active_node(profile)
+    entry = _running.get(profile["id"])
+    running = bool(entry and entry["proc"].poll() is None)
+    if not running or not entry.get("core_proc"):
+        profile["active_node_id"] = target["id"]
+        profile["proxy_mode"] = "node"
+        _sync_node_fields(profile)
+        save_store(store)
+        if running:
+            return False, "已切换,重启这个环境窗口后生效(当前窗口启动时没走节点)"
+        return False, f"已切换到「{target.get('name') or target.get('protocol')}」,下次启动生效"
+    if old and old["id"] == target["id"]:
+        return True, "已经是这个节点了"
+    port = entry["core_port"]
+    _stop_core(entry)
+    entry.update(core_proc=None, core_config=None, core_log=None)
+    last_err = None
+    for attempt in range(3):
+        try:
+            node = parse_node_link(target["link"])
+            proc, _, config_file, log_fh = start_core(
+                store, profile, node, local_port=port)
+            entry.update(core_proc=proc, core_config=config_file, core_log=log_fh)
+            profile["active_node_id"] = target["id"]
+            profile["proxy_mode"] = "node"
+            _sync_node_fields(profile)
+            save_store(store)
+            return True, f"已切换到「{target.get('name') or target.get('protocol')}」,新连接走新节点"
+        except (RuntimeError, ValueError) as e:
+            last_err = e
+            time.sleep(0.4)
+    # 回滚:旧节点同端口重新起核心,当前节点不变
+    if old:
+        try:
+            node = parse_node_link(old["link"])
+            proc, _, config_file, log_fh = start_core(
+                store, profile, node, local_port=port)
+            entry.update(core_proc=proc, core_config=config_file, core_log=log_fh)
+        except (RuntimeError, ValueError):
+            pass
+    raise RuntimeError(f"切换失败,已保持原节点:{last_err}")
 
 
 def stop_profile(profile_id):
@@ -967,6 +1290,175 @@ def stop_profile(profile_id):
             proc.kill()
     _stop_core(entry)
     return True
+
+
+# ---------------------------------------------------------------- 复制/分组/备份
+_CACHE_DIRS = {"Cache", "Code Cache", "GPUCache", "DawnCache", "ShaderCache",
+               "GrShaderCache", "blob_storage", "Service Worker"}
+
+
+def _ignore_cache(dirpath, names):
+    return [n for n in names if n in _CACHE_DIRS]
+
+
+def clone_profile(store, profile, copy_data=False):
+    """克隆环境:配置复制、节点列表复制(新节点 id)、名称加「副本」后缀;
+    copy_data 时连登录态目录一起复制(跳过缓存目录)。"""
+    import copy as _copy
+    migrate_profile_nodes(profile)
+    new = _copy.deepcopy(profile)
+    new["id"] = uuid.uuid4().hex[:12]
+    new["created_at"] = int(time.time())
+    base = profile.get("name", "未命名环境")
+    names = {p.get("name") for p in store["profiles"]}
+    candidate, i = f"{base} 副本", 2
+    while candidate in names:
+        candidate = f"{base} 副本{i}"
+        i += 1
+    new["name"] = candidate[:60]
+    id_map = {}
+    for n in new.get("nodes", []):
+        old_id = n["id"]
+        n["id"] = uuid.uuid4().hex[:10]
+        n.pop("last_test", None)
+        id_map[old_id] = n["id"]
+    if new.get("active_node_id") in id_map:
+        new["active_node_id"] = id_map[new["active_node_id"]]
+    _sync_node_fields(new)
+    dest = PROFILES_ROOT / new["id"]
+    if copy_data:
+        src = PROFILES_ROOT / profile["id"]
+        if src.is_dir():
+            shutil.copytree(src, dest, ignore=_ignore_cache)
+        else:
+            dest.mkdir(parents=True, exist_ok=True)
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+    store["profiles"].append(new)
+    save_store(store)
+    return new
+
+
+def group_action(store, group, action):
+    """一键启动/关闭某组全部环境。返回每环境结果,单个失败不中断。"""
+    results = []
+    for p in list(store["profiles"]):
+        if (p.get("group") or "") != group:
+            continue
+        try:
+            if action == "launch":
+                if is_running(p["id"]):
+                    results.append({"id": p["id"], "name": p["name"],
+                                    "ok": True, "skipped": "已在运行"})
+                else:
+                    launch_profile(store, p)
+                    results.append({"id": p["id"], "name": p["name"], "ok": True})
+            else:
+                stopped = stop_profile(p["id"])
+                results.append({"id": p["id"], "name": p["name"],
+                                "ok": True, "stopped": stopped})
+        except (RuntimeError, ValueError) as e:
+            results.append({"id": p["id"], "name": p["name"],
+                            "ok": False, "error": str(e)})
+    return results
+
+
+def export_backup(store):
+    """导出备份 zip 到临时文件:profiles.json(含节点链接密钥!)+ 各环境
+    登录态目录(跳过缓存)。返回 (临时文件路径, 跳过文件数)。"""
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(prefix="xpb-backup-", suffix=".zip")
+    os.close(fd)
+    skipped = 0
+    with zipfile.ZipFile(tmp_name, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("profiles.json",
+                    json.dumps(store, ensure_ascii=False, indent=2))
+        zf.writestr("BACKUP-README.txt",
+                    "小葭多账号隔离浏览器备份。profiles.json 含节点链接密钥,"
+                    "请妥善保管,不要发给别人。\n")
+        for p in store["profiles"]:
+            root = PROFILES_ROOT / p["id"]
+            if not root.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in _CACHE_DIRS]
+                for fn in filenames:
+                    full = Path(dirpath) / fn
+                    arc = f"profiles/{p['id']}/" + str(
+                        full.relative_to(root)).replace(os.sep, "/")
+                    try:
+                        zf.write(full, arc)
+                    except OSError:
+                        skipped += 1  # 被浏览器锁定等,跳过
+    return tmp_name, skipped
+
+
+def import_backup(store, zip_path):
+    """导入备份 zip:校验路径防穿越,只认 profiles.json 与 profiles/<id>/。
+    id 冲突的环境换新 id 导入(不覆盖现有),名称加「(导入)」。
+    导入前备份当前 profiles.json。返回导入环境数。"""
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        names = []
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if name.endswith("/"):
+                continue
+            parts = name.split("/")
+            if (name.startswith("/") or ".." in parts or ":" in parts[0]
+                    or not (name in ("profiles.json", "BACKUP-README.txt")
+                            or (len(parts) >= 3 and parts[0] == "profiles"
+                                and re.fullmatch(r"[\w-]+", parts[1])))):
+                raise ValueError(f"备份包里有不安全或不认识的路径:{name[:80]}")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError("备份包里有符号链接,拒绝导入")
+            names.append(name)
+        if "profiles.json" not in names:
+            raise ValueError("备份包里没有 profiles.json,不是本工具的备份")
+        try:
+            data = json.loads(zf.read("profiles.json").decode("utf-8"))
+            incoming = data["profiles"]
+            assert isinstance(incoming, list)
+        except Exception:
+            raise ValueError("备份包 profiles.json 损坏")
+        # 先全部校验节点链接,坏的整包拒绝,避免导一半
+        for p in incoming:
+            if not isinstance(p, dict) or not re.fullmatch(
+                    r"[\w-]+", str(p.get("id", ""))):
+                raise ValueError("备份包里有环境 id 不合法")
+            migrate_profile_nodes(p)
+            for n in p.get("nodes", []):
+                parse_node_link(n["link"])
+        if PROFILES_FILE.exists():
+            backup = PROFILES_FILE.with_name(
+                f"profiles.json.pre-import-{int(time.time())}.bak")
+            shutil.copyfile(PROFILES_FILE, backup)
+            _chmod_private(backup)
+        existing_ids = {p["id"] for p in store["profiles"]}
+        id_map = {}
+        for p in incoming:
+            old_id = p["id"]
+            if old_id in existing_ids:
+                p["id"] = uuid.uuid4().hex[:12]
+                p["name"] = (str(p.get("name", "未命名环境")) + "(导入)")[:60]
+            existing_ids.add(p["id"])
+            id_map[old_id] = p["id"]
+            store["profiles"].append(p)
+        PROFILES_ROOT.mkdir(parents=True, exist_ok=True)
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if name.endswith("/") or not name.startswith("profiles/"):
+                continue
+            parts = name.split("/")
+            new_id = id_map.get(parts[1])
+            if not new_id:
+                continue
+            dest = (PROFILES_ROOT / new_id).joinpath(*parts[2:])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src_f, open(dest, "wb") as out_f:
+                shutil.copyfileobj(src_f, out_f)
+        save_store(store)
+        return len(incoming)
 
 
 # ---------------------------------------------------------------- 时区(CDP)
@@ -1239,15 +1731,60 @@ class Handler(BaseHTTPRequestHandler):
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
         elif path == "/api/core/download":
             self._send_json(dict(_core_download))
+        elif path == "/api/backup/export":
+            with _lock:
+                store = load_store()
+            tmp_name, skipped = export_backup(store)
+            try:
+                size = os.path.getsize(tmp_name)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="xiaojia-profile-backup-'
+                    f'{time.strftime("%Y%m%d-%H%M%S")}.zip"')
+                self.send_header("Content-Length", str(size))
+                self.send_header("X-XPB-Skipped", str(skipped))
+                self.end_headers()
+                with open(tmp_name, "rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile)
+            finally:
+                os.unlink(tmp_name)
         elif path == "/api/health":
             self._send_json({"ok": True, "app": APP_NAME, "version": VERSION})
         else:
             self._send_json({"error": "not found"}, 404)
 
+    def _import_backup(self):
+        import tempfile
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n or n > 4 * 1024 ** 3:
+            return self._send_json({"error": "备份文件大小不正常"}, 400)
+        fd, tmp_name = tempfile.mkstemp(prefix="xpb-import-", suffix=".zip")
+        try:
+            remaining = n
+            with os.fdopen(fd, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+            with _lock:
+                store = load_store()
+                count = import_backup(store, tmp_name)
+            self._send_json({"ok": True, "imported": count})
+        except (ValueError, zipfile.BadZipFile) as e:
+            self._send_json({"error": str(e) or "备份包损坏"}, 400)
+        finally:
+            os.unlink(tmp_name)
+
     def do_POST(self):
         if not self._guard(api=True):
             return
         path = urlparse(self.path).path
+        if path == "/api/backup/import":
+            return self._import_backup()
         body = self._read_json()
         try:
             if path == "/api/profiles":
@@ -1288,6 +1825,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "created": len(created),
                                  "profiles": [public_profile(p) for p in created],
                                  "errors": errors})
+            elif path == "/api/groups/action":
+                action = str(body.get("action", ""))
+                if action not in ("launch", "stop"):
+                    raise ValueError("action 只能是 launch 或 stop")
+                with _lock:
+                    store = load_store()
+                results = group_action(store, str(body.get("group", "")), action)
+                self._send_json({"ok": True, "results": results})
             elif path == "/api/core/download":
                 self._send_json(start_core_download())
             elif path == "/api/settings/pick-browser":
@@ -1316,7 +1861,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_store(store)
                 self._send_json({"ok": True})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -1328,6 +1873,25 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "launch":
                     launch_profile(store, profile)
                     self._send_json({"ok": True})
+                elif action == "switch-node":
+                    live, message = switch_node(
+                        store, profile, str(body.get("node_id", "")))
+                    self._send_json({"ok": True, "live": live, "message": message,
+                                     "profile": public_profile(
+                                         profile, running=is_running(pid))})
+                elif action == "test-node":
+                    result = test_node(store, profile,
+                                       str(body.get("node_id", "")))
+                    self._send_json({"ok": True, "result": result,
+                                     "profile": public_profile(
+                                         profile, running=is_running(pid))})
+                elif action == "clone":
+                    with _lock:
+                        new = clone_profile(
+                            store, profile,
+                            copy_data=bool(body.get("copy_data")))
+                    self._send_json({"ok": True,
+                                     "profile": public_profile(new)})
                 else:
                     self._send_json({"ok": True, "stopped": stop_profile(pid)})
         except (RuntimeError, ValueError) as e:
@@ -1407,6 +1971,17 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .dot{width:9px;height:9px;border-radius:50%;background:#cbd5e1;display:inline-block}
 .dot.on{background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.18)}
 .actions{display:flex;gap:8px;margin-top:16px}.actions .btn{flex:1}
+.grouphead{display:flex;align-items:center;gap:12px;margin:26px 0 4px}
+.grouphead h2{font-size:19px}.grouphead .hint{flex:1}
+.grouphead button{padding:7px 14px}
+.nodesel{width:100%;margin-top:14px;padding:10px 12px;border:1.5px solid var(--line);border-radius:12px;font:inherit;background:#f8faff;color:var(--ink)}
+.nodesel:focus{outline:none;border-color:var(--blue)}
+.nodelist{margin-top:8px;display:flex;flex-direction:column;gap:8px}
+.noderow{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1.5px solid var(--line);border-radius:12px;font-size:14px}
+.noderow.cur{border-color:var(--blue);background:#eef2ff}
+.noderow input{width:auto}.noderow .grow{flex:1;word-break:break-all}
+.noderow button{padding:5px 12px;border-radius:9px;background:#fff;border:1px solid var(--line);color:#dc2626}
+.noderow button:hover{border-color:#dc2626}
 .empty{text-align:center;color:var(--muted);padding:70px 0;background:#fff;border:1px dashed var(--line);border-radius:20px;margin-top:20px}
 dialog{border:0;border-radius:20px;padding:0;width:min(520px,92vw);box-shadow:0 24px 60px rgba(20,20,43,.3)}
 dialog::backdrop{background:rgba(20,20,43,.45)}
@@ -1430,8 +2005,11 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
 <button class="btn-ghost" onclick="openSettings()">设置</button>
 <button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
+<button class="btn-ghost" onclick="exportBackup()">导出备份</button>
+<button class="btn-ghost" onclick="document.getElementById('importFile').click()">导入备份</button>
+<input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
 <button class="btn" onclick="openForm()">＋ 新建环境</button></div>
-<div class="grid" id="grid"></div>
+<div id="groups"></div>
 <div class="empty" id="empty" style="display:none">还没有环境,点「新建环境」创建第一个吧</div>
 </main>
 <footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报</footer>
@@ -1440,6 +2018,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <h2 id="formTitle">新建环境</h2><p class="hint">名称必填,其余按需填</p>
 <input type="hidden" id="f_id">
 <label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01">
+<label>分组(可空,如:Hark 账号组;同组可一键全开全关)</label>
+<input id="f_group" list="groupList" placeholder="如:Hark 账号组"><datalist id="groupList"></datalist>
 <label>标记颜色(卡片色条 + 窗口标题圆点 + 页面顶部色条同色)</label>
 <div class="swatches" id="f_colors"></div>
 <label>起始网址</label><input id="f_start_url" placeholder="如:hark.com">
@@ -1450,8 +2030,10 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label><input type="radio" name="proxy_mode" value="node" onchange="toggleMode()">节点链接</label>
 </div>
 <div id="box_proxy"><label>代理(HTTP / SOCKS5)</label><input id="f_proxy" placeholder="如:socks5://127.0.0.1:1080 或 http://127.0.0.1:7890"></div>
-<div id="box_node"><label>节点分享链接(vless / trojan / ss / hysteria2)</label>
-<textarea id="f_node_link" placeholder="粘贴 vless://… 之类的分享链接,启动时自动起本地核心转换"></textarea>
+<div id="box_node"><label>已保存的节点(点选为当前使用,可存多个备用)</label>
+<div class="nodelist" id="nodeList"></div>
+<label>添加节点链接(vless / trojan / ss / hysteria2,一行一个可粘多条)</label>
+<textarea id="f_node_link" placeholder="粘贴 vless://… 之类的分享链接,一行一个;启动时自动起本地核心转换"></textarea>
 <p class="hint" id="nodeHint"></p></div>
 <div class="row"><div><label>语言</label><input id="f_lang" placeholder="如:en-US / zh-CN"></div>
 <div><label>时区</label><input id="f_timezone" placeholder="如:America/New_York"></div></div>
@@ -1486,7 +2068,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn">导入</button></div></form></dialog>
 <div id="toast"></div>
 <script>
-const $=id=>document.getElementById(id);let profiles=[];
+const $=id=>document.getElementById(id);let profiles=[],lastGroups=[];
 function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
 const TOKEN='__XPB_TOKEN__';
 async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};const r=await fetch(path,opt);const d=await r.json();if(!r.ok)throw new Error(d.error||'出错了');return d}
@@ -1504,46 +2086,135 @@ async function load(){
   $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
     :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
   $('empty').style.display=profiles.length?'none':'block';
-  $('grid').innerHTML=profiles.map(p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
+  $('groupList').innerHTML=[...new Set(profiles.map(p=>p.group).filter(Boolean))]
+    .map(g=>`<option value="${esc(g)}">`).join('');
+  const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
     <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
     ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
     <div class="meta">
       ${p.start_url?`<span class="tag">${esc(p.start_url)}</span>`:''}
-      ${p.has_node?`<span class="tag">节点 ${esc(p.node_protocol)}${p.node_name?' · '+esc(p.node_name):''}</span>`
-        :(p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
+      ${p.has_node?`<span class="tag">节点 ${esc(p.node_protocol)}${p.node_name?' · '+esc(p.node_name):''}${(p.nodes||[]).length>1?` (共${p.nodes.length}个)`:''}</span>`
+        :(p.proxy_mode==='manual'&&p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
       ${p.lang?`<span class="tag">${esc(p.lang)}</span>`:''}${p.timezone?`<span class="tag">${esc(p.timezone)}</span>`:''}
       ${p.note?`<div>${esc(p.note)}</div>`:''}
     </div>
+    ${(p.nodes||[]).length>1?`<select class="nodesel" onchange="switchNode('${p.id}',this.value)" title="切换当前节点${p.running?'(运行中立即生效,不用关窗口)':''}">
+      ${p.nodes.map(n=>`<option value="${esc(n.id)}" ${n.active?'selected':''}>${n.active?'● ':'○ '}${esc(n.protocol)}${n.name?' · '+esc(n.name):''}</option>`).join('')}
+    </select>`:''}
+    ${(()=>{const n=(p.nodes||[]).find(x=>x.active);const t=n&&n.last_test;
+      return t?`<div class="meta">${t.ok?`测速 ✔ ${t.latency_ms}ms${t.exit_ip?' · 出口 '+esc(t.exit_ip):''}`:'测速 ✘ 不通'+(t.error?'('+esc(t.error)+')':'')}</div>`:''})()}
     <div class="actions">
       ${p.running?`<button class="btn" onclick="act('${p.id}','stop')">关闭窗口</button>`
                  :`<button class="btn" onclick="act('${p.id}','launch')">启动</button>`}
+      ${(p.nodes||[]).length?`<button class="btn-ghost" onclick="testNode('${p.id}',this)">测速</button>`:''}
+      <button class="btn-ghost" onclick="cloneProfile('${p.id}')">复制</button>
       <button class="btn-ghost" onclick="openForm('${p.id}')">编辑</button>
       <button class="btn-ghost" onclick="del('${p.id}')">删除</button>
-    </div></article>`).join('');
+    </div></article>`;
+  const groupNames=[...new Set(profiles.map(p=>p.group||''))];
+  const ordered=groupNames.filter(g=>g).concat(groupNames.includes('')?['']:[]);
+  lastGroups=ordered;
+  $('groups').innerHTML=ordered.map((g,gi)=>{
+    const items=profiles.filter(p=>(p.group||'')===g);
+    const head=(ordered.length>1||g)?`<div class="grouphead"><h2>${esc(g||'未分组')}</h2>
+      <span class="hint">${items.length} 个环境 · ${items.filter(p=>p.running).length} 运行中</span>
+      <button class="btn-ghost" onclick="groupAct(lastGroups[${gi}],'launch')">一键全开</button>
+      <button class="btn-ghost" onclick="groupAct(lastGroups[${gi}],'stop')">一键全关</button></div>`:'';
+    return head+'<div class="grid">'+items.map(cardHtml).join('')+'</div>';
+  }).join('');
 }
 async function act(id,action){try{await api(`/api/profiles/${id}/${action}`,{method:'POST'});
   toast(action==='launch'?'已启动':'已关闭');setTimeout(load,600)}catch(e){toast(e.message)}}
+async function switchNode(id,nodeId){
+  try{const d=await api(`/api/profiles/${id}/switch-node`,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({node_id:nodeId})});
+    toast(d.message||'已切换')}catch(e){toast(e.message)}
+  load()}
+async function testNode(id,btn){
+  btn.disabled=true;btn.textContent='测速中…';
+  try{const d=await api(`/api/profiles/${id}/test-node`,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'});
+    const r=d.result;
+    toast(r.ok?`通 ✔ ${r.latency_ms}ms${r.exit_ip?' 出口 '+r.exit_ip:''}`
+              :'不通 ✘ '+(r.error||''));
+  }catch(e){toast(e.message)}
+  load()}
+async function cloneProfile(id){
+  const p=profiles.find(x=>x.id===id);
+  const copyData=confirm(`复制环境「${p.name}」\n\n确定 = 连登录态一起复制(新环境打开就是已登录)\n取消 = 全新环境(只复制配置和节点,登录态空白)`);
+  try{const d=await api(`/api/profiles/${id}/clone`,{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({copy_data:copyData})});
+    toast('已复制为「'+d.profile.name+'」');load()}catch(e){toast(e.message)}}
+async function groupAct(group,action){
+  try{const d=await api('/api/groups/action',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({group,action})});
+    const ok=d.results.filter(r=>r.ok).length;
+    const bad=d.results.filter(r=>!r.ok);
+    toast(`${action==='launch'?'启动':'关闭'}完成:${ok}/${d.results.length} 成功`
+      +(bad.length?`,失败:${bad.map(r=>r.name).join('、')}`:''));
+  }catch(e){toast(e.message)}
+  setTimeout(load,600)}
+async function exportBackup(){
+  if(!confirm('导出备份 zip:含全部环境配置、节点链接密钥和登录态。\n⚠ 备份文件等于账号钥匙,请妥善保管,不要发给别人。\n建议先关闭所有环境窗口再导出(运行中个别文件可能被锁定跳过)。\n\n继续导出?'))return;
+  try{const r=await fetch('/api/backup/export',{headers:{'X-XPB-Token':TOKEN}});
+    if(!r.ok)throw new Error('导出失败');
+    const blob=await r.blob();
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='xiaojia-profile-backup.zip';a.click();
+    URL.revokeObjectURL(a.href);
+    const skipped=r.headers.get('X-XPB-Skipped');
+    toast('备份已导出'+(skipped&&skipped!=='0'?`(跳过 ${skipped} 个被锁定文件)`:''));
+  }catch(e){toast(e.message)}}
+async function importBackup(input){
+  const file=input.files[0];input.value='';
+  if(!file)return;
+  if(!confirm('导入备份:环境会合并进来(重名/同 id 的换新 id,不覆盖现有),导入前会自动备份当前配置。继续?'))return;
+  try{const r=await fetch('/api/backup/import',{method:'POST',
+      headers:{'X-XPB-Token':TOKEN,'Content-Type':'application/zip'},body:file});
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error||'导入失败');
+    toast(`已导入 ${d.imported} 个环境`);load()}catch(e){toast(e.message)}}
+let removeNodeIds=new Set(),formNodes=[];
+function renderNodeList(){
+  const box=$('nodeList');
+  const rows=formNodes.filter(n=>!removeNodeIds.has(n.id));
+  box.innerHTML=rows.length?rows.map(n=>`<div class="noderow ${n.active?'cur':''}">
+    <input type="radio" name="f_active_node" value="${esc(n.id)}" ${n.active?'checked':''}
+      onchange="formNodes.forEach(x=>x.active=x.id==='${esc(n.id)}');renderNodeList()">
+    <span class="grow">${esc(n.protocol)}${n.name?' · '+esc(n.name):''}${n.active?' <span class="tag">当前</span>':''}</span>
+    <button type="button" onclick="removeNodeIds.add('${esc(n.id)}');renderNodeList()">删除</button>
+  </div>`).join(''):'<p class="hint">还没有节点,在下面粘贴添加</p>';
+  $('nodeHint').textContent=rows.length
+    ?'链接含密钥不回显;删光所有节点保存后出口自动回落直连':'';
+}
 function toggleMode(){const m=document.querySelector('input[name=proxy_mode]:checked').value;
   $('box_proxy').style.display=m==='manual'?'block':'none';
   $('box_node').style.display=m==='node'?'block':'none'}
 function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   $('formTitle').textContent=id?'编辑环境':'新建环境';
-  for(const k of['id','name','start_url','proxy','lang','timezone','user_agent','note'])
+  for(const k of['id','name','group','start_url','proxy','lang','timezone','user_agent','note'])
     $('f_'+k).value=p[k]||'';
-  $('f_node_link').value='';  // 链接含密钥不回填,留空=不改
-  $('nodeHint').textContent=p.has_node
-    ?`已保存节点:${p.node_protocol}${p.node_name?' · '+p.node_name:''}(留空不改,粘贴新链接则替换)`:'';
+  $('f_node_link').value='';  // 链接含密钥不回填,只用于新增
+  removeNodeIds=new Set();
+  formNodes=(p.nodes||[]).map(n=>({...n}));
+  renderNodeList();
   const color=PALETTE.includes(p.color)?p.color:PALETTE[profiles.length%PALETTE.length];
   document.querySelector(`input[name=f_color][value="${color}"]`).checked=true;
-  const mode=p.has_node?'node':(p.proxy?'manual':'none');
+  const mode=p.proxy_mode||(p.has_node?'node':(p.proxy?'manual':'none'));
   document.querySelector(`input[name=proxy_mode][value=${mode}]`).checked=true;
   toggleMode();dlg.showModal()}
 async function saveProfile(e){e.preventDefault();
-  const body={};for(const k of['name','start_url','proxy','lang','timezone','user_agent','note'])
+  const body={};for(const k of['name','group','start_url','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
   body.color=document.querySelector('input[name=f_color]:checked').value;
   body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
-  body.node_link=$('f_node_link').value.trim();
+  body.node_links=$('f_node_link').value;
+  body.remove_node_ids=[...removeNodeIds];
+  const actNode=formNodes.find(n=>n.active&&!removeNodeIds.has(n.id));
+  if(actNode)body.active_node_id=actNode.id;
   try{const id=$('f_id').value;
     await api(id?'/api/profiles/'+id:'/api/profiles',
       {method:id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
