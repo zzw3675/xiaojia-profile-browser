@@ -10,8 +10,12 @@ sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
 
 安全底线:
 - 只监听 127.0.0.1,不对外提供服务(节点核心的本地入站同样只听 127.0.0.1)
-- 不存账号密码 / TOTP(干脆不做密码保险库);节点链接含密钥,只存本地
-  配置文件(权限收紧 600),界面打码,接口不回显
+- 账号密码默认不存;只有用户主动建「加密密码池」(v0.6.4)时才把
+  Chrome 导出的密码 CSV 用主密码(PBKDF2 派生密钥 +
+  ChaCha20-Poly1305)加密存 data/password-vault.json,解锁还要
+  2FAS 动态码双重验证,明文只进内存、临时文件覆写删除,接口
+  不回显密码。节点链接含密钥,只存本地配置文件(权限收紧 600),
+  界面打码,接口不回显
 - 不联网上报、无遥测、无自动更新;联网动作只有用户主动触发的:
   设置里点「一键下载核心」(从 sing-box 官方 GitHub 下载并校验 SHA256)、
   点「刷新订阅」(只 GET 用户自己填的订阅地址)、节点测速/自动切换
@@ -26,6 +30,7 @@ sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
 import base64
 import ctypes
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -50,7 +55,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -2406,6 +2411,350 @@ def distribute_password_pool(store, csv_text, profile_ids, sites=None):
     return {"rows": rows, "results": results}
 
 
+# ---------------------------------------------------------------- 加密密码池(v0.6.4)
+# 主密码 + 2FAS 动态码双重解锁。设计说明(鸡生蛋问题):
+# - 池子文件 data/password-vault.json:密码 CSV 和 TOTP 密钥都用
+#   主密码派生的密钥加密(PBKDF2-HMAC-SHA256 60 万轮 +
+#   ChaCha20-Poly1305 AEAD,RFC 8439;标准库无 AES/ChaCha,
+#   这里是按 RFC 实现并用官方测试向量自检过的纯 Python 版)。
+# - 解锁顺序:输主密码 -> 解密出 TOTP 密钥(只进内存) -> 验动态码
+#   -> 验过才解密密码 CSV 分发。动态码是第二道门:主密码被人
+#   偷看/猜到、但对方没拿到池子文件时,经界面/接口用池子还得
+#   过动态码;防重放:用过的动态码时间步记在池子文件里,同一
+#   个码不能用第二次。诚实边界:池子文件和主密码同时泄露时,
+#   对方可离线解密绕过动态码——所以池子文件别外传、主密码别
+#   跟别的账号共用。主密码忘了池子作废(只能清空重建)。
+# - 失败锁定:连续 5 次解锁失败锁 60 秒(内存计数,重启清零)。
+# - 明文只进内存;分发复用 v0.6.2 的临时文件覆写删除流程。
+# - 备份导出不含池子文件(见 export_backup),换机要重新建池。
+VAULT_KDF_ITERATIONS = 600_000
+_vault_fail = {"count": 0, "locked_until": 0.0}
+
+
+def _vault_path():
+    return DATA_DIR / "password-vault.json"
+
+
+def _chacha20_block(key, counter, nonce):
+    consts = b"expand 32-byte k"
+    state = list(struct.unpack("<4I", consts)
+                 + struct.unpack("<8I", key)
+                 + (counter,) + struct.unpack("<3I", nonce))
+    work = state[:]
+
+    def qr(a, b, c, d):
+        work[a] = (work[a] + work[b]) & 0xFFFFFFFF
+        work[d] = ((work[d] ^ work[a]) << 16 | (work[d] ^ work[a]) >> 16) \
+            & 0xFFFFFFFF
+        work[c] = (work[c] + work[d]) & 0xFFFFFFFF
+        work[b] = ((work[b] ^ work[c]) << 12 | (work[b] ^ work[c]) >> 20) \
+            & 0xFFFFFFFF
+        work[a] = (work[a] + work[b]) & 0xFFFFFFFF
+        work[d] = ((work[d] ^ work[a]) << 8 | (work[d] ^ work[a]) >> 24) \
+            & 0xFFFFFFFF
+        work[c] = (work[c] + work[d]) & 0xFFFFFFFF
+        work[b] = ((work[b] ^ work[c]) << 7 | (work[b] ^ work[c]) >> 25) \
+            & 0xFFFFFFFF
+
+    for _ in range(10):
+        qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15)
+        qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+    return struct.pack("<16I", *[((w + s) & 0xFFFFFFFF)
+                                 for w, s in zip(work, state)])
+
+
+def _chacha20_xor(key, nonce, data, counter=1):
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        block = _chacha20_block(key, counter, nonce)
+        chunk = data[i:i + 64]
+        out += (int.from_bytes(chunk, "little")
+                ^ int.from_bytes(block[:len(chunk)], "little")
+                ).to_bytes(len(chunk), "little")
+        counter += 1
+    return bytes(out)
+
+
+def _poly1305_mac(key32, msg):
+    r = int.from_bytes(key32[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s = int.from_bytes(key32[16:], "little")
+    p = (1 << 130) - 5
+    acc = 0
+    for i in range(0, len(msg), 16):
+        chunk = msg[i:i + 16]
+        acc = ((acc + int.from_bytes(chunk, "little")
+                + (1 << (8 * len(chunk)))) * r) % p
+    return ((acc + s) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+
+def _aead_encrypt(key, plaintext, aad=b""):
+    """ChaCha20-Poly1305 AEAD(RFC 8439),返回 (nonce, ciphertext, tag)。"""
+    nonce = secrets.token_bytes(12)
+    otk = _chacha20_block(key, 0, nonce)[:32]
+    ciphertext = _chacha20_xor(key, nonce, plaintext, counter=1)
+    mac_data = (aad + b"\0" * ((16 - len(aad) % 16) % 16)
+                + ciphertext + b"\0" * ((16 - len(ciphertext) % 16) % 16)
+                + struct.pack("<QQ", len(aad), len(ciphertext)))
+    return nonce, ciphertext, _poly1305_mac(otk, mac_data)
+
+
+def _aead_decrypt(key, nonce, ciphertext, tag, aad=b""):
+    otk = _chacha20_block(key, 0, nonce)[:32]
+    mac_data = (aad + b"\0" * ((16 - len(aad) % 16) % 16)
+                + ciphertext + b"\0" * ((16 - len(ciphertext) % 16) % 16)
+                + struct.pack("<QQ", len(aad), len(ciphertext)))
+    if not secrets.compare_digest(_poly1305_mac(otk, mac_data), tag):
+        raise ValueError("解密失败(主密码不对或池子文件损坏)")
+    return _chacha20_xor(key, nonce, ciphertext, counter=1)
+
+
+def _vault_derive(master_password, salt, iterations):
+    return hashlib.pbkdf2_hmac("sha256", master_password.encode("utf-8"),
+                               salt, iterations, dklen=32)
+
+
+def _totp_code(secret, counter, digits=6):
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(secret, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(value % (10 ** digits)).zfill(digits)
+
+
+def _totp_verify(secret, code, now=None, last_counter=-1):
+    """验动态码(±1 个时间步容错,防重放),通过返回时间步,否则 None。"""
+    code = str(code or "").strip().replace(" ", "")
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    counter = int((time.time() if now is None else now) // 30)
+    for cand in (counter - 1, counter, counter + 1):
+        if cand > last_counter and secrets.compare_digest(
+                _totp_code(secret, cand), code):
+            return cand
+    return None
+
+
+def _b64e(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def _b64d(text):
+    return base64.b64decode(str(text).encode("ascii"))
+
+
+def _vault_load():
+    path = _vault_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["version"] == 1 and data["kdf"]["algo"] == "pbkdf2-sha256"
+        return data
+    except Exception:
+        raise ValueError("密码池文件损坏,无法读取(可清空后重建)")
+
+
+def _vault_save(data):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path = _vault_path()
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    _chmod_private(path)
+
+
+def vault_status():
+    """池子状态:只回条数/网站账号列表/时间,绝不回密码与密钥。"""
+    try:
+        data = _vault_load()
+    except ValueError as e:
+        return {"exists": True, "broken": True, "error": str(e)}
+    if not data:
+        return {"exists": False}
+    meta = data.get("meta") or {}
+    return {"exists": True, "rows": meta.get("rows", 0),
+            "sites": meta.get("sites") or [],
+            "created_at": meta.get("created_at"),
+            "updated_at": meta.get("updated_at")}
+
+
+def vault_new_totp_secret():
+    """生成待绑定的动态码密钥(建池/重新绑定时用,验证通过才保存)。"""
+    secret = secrets.token_bytes(20)
+    b32 = base64.b32encode(secret).decode("ascii").rstrip("=")
+    grouped = " ".join(b32[i:i + 4] for i in range(0, len(b32), 4))
+    otpauth = ("otpauth://totp/" + quote(APP_NAME + "密码池")
+               + "?secret=" + b32 + "&issuer=" + quote(APP_NAME)
+               + "&algorithm=SHA1&digits=6&period=30")
+    return {"secret": grouped, "otpauth": otpauth}
+
+
+def _totp_secret_from_b32(text):
+    clean = re.sub(r"[^A-Za-z2-7]", "", str(text or "")).upper()
+    if len(clean) < 16:
+        raise ValueError("动态码密钥不对,请重新生成")
+    clean += "=" * ((8 - len(clean) % 8) % 8)
+    try:
+        return base64.b32decode(clean)
+    except Exception:
+        raise ValueError("动态码密钥不对,请重新生成")
+
+
+def _vault_check_master(master_password):
+    if not isinstance(master_password, str) or len(master_password) < 8:
+        raise ValueError("主密码至少 8 位,别跟其他账号共用")
+
+
+def _vault_sites_meta(sites):
+    out = []
+    for row in (sites or [])[:50]:
+        if isinstance(row, dict):
+            url = str(row.get("url", "")).strip()[:200]
+            account = str(row.get("account", "")).strip()[:120]
+            if url:
+                out.append({"url": url, "account": account})
+    return out
+
+
+def _vault_build(csv_text, master_password, totp_secret, sites, created_at):
+    rows = _pw_csv_validate(csv_text)
+    salt = secrets.token_bytes(16)
+    key = _vault_derive(master_password, salt, VAULT_KDF_ITERATIONS)
+    t_nonce, t_ct, t_tag = _aead_encrypt(key, totp_secret, b"xpb-vault-totp")
+    p_nonce, p_ct, p_tag = _aead_encrypt(
+        key, csv_text.encode("utf-8"), b"xpb-vault-pool")
+    now = int(time.time())
+    return {
+        "version": 1,
+        "kdf": {"algo": "pbkdf2-sha256",
+                "iterations": VAULT_KDF_ITERATIONS, "salt": _b64e(salt)},
+        "totp": {"nonce": _b64e(t_nonce), "ciphertext": _b64e(t_ct),
+                 "tag": _b64e(t_tag)},
+        "pool": {"nonce": _b64e(p_nonce), "ciphertext": _b64e(p_ct),
+                 "tag": _b64e(p_tag)},
+        "meta": {"rows": rows, "sites": _vault_sites_meta(sites),
+                 "created_at": created_at or now, "updated_at": now},
+        "last_totp_counter": -1,
+    }
+
+
+def create_vault(csv_text, master_password, totp_secret_b32, code,
+                 sites=None, now=None):
+    """首次建池:CSV + 设主密码 + 绑定动态码(验码通过才保存)。"""
+    if _vault_load():
+        raise ValueError("密码池已经存在,要换内容请用「更新池子」")
+    _vault_check_master(master_password)
+    secret = _totp_secret_from_b32(totp_secret_b32)
+    counter = _totp_verify(secret, code, now=now)
+    if counter is None:
+        raise ValueError("动态码不对:确认已把密钥加进 2FAS,输当前 6 位码")
+    data = _vault_build(csv_text, master_password, secret, sites, None)
+    data["last_totp_counter"] = counter  # 绑定用过的码不能再用
+    _vault_save(data)
+    return vault_status()
+
+
+def _vault_unlock(master_password, code, now=None):
+    """双重解锁:主密码解密 TOTP 密钥 -> 验动态码 -> 解密 CSV。
+    返回 (csv_text, meta, totp_secret, vault_data)。失败抛 ValueError
+    并计入锁定计数。"""
+    if time.time() < _vault_fail["locked_until"]:
+        wait = int(_vault_fail["locked_until"] - time.time()) + 1
+        raise ValueError(f"解锁失败次数太多,请 {wait} 秒后再试")
+    data = _vault_load()
+    if not data:
+        raise ValueError("还没有密码池,先建池")
+    try:
+        kdf = data["kdf"]
+        key = _vault_derive(str(master_password or ""),
+                            _b64d(kdf["salt"]), int(kdf["iterations"]))
+        try:
+            secret = _aead_decrypt(
+                key, _b64d(data["totp"]["nonce"]),
+                _b64d(data["totp"]["ciphertext"]),
+                _b64d(data["totp"]["tag"]), b"xpb-vault-totp")
+        except ValueError:
+            raise ValueError("主密码不对")
+        counter = _totp_verify(secret, code, now=now,
+                               last_counter=data.get("last_totp_counter", -1))
+        if counter is None:
+            raise ValueError("动态码不对或已用过,请等 2FAS 刷新出新码再输")
+        csv_text = _aead_decrypt(
+            key, _b64d(data["pool"]["nonce"]),
+            _b64d(data["pool"]["ciphertext"]),
+            _b64d(data["pool"]["tag"]), b"xpb-vault-pool").decode("utf-8")
+    except ValueError:
+        _vault_fail["count"] += 1
+        if _vault_fail["count"] >= 5:
+            _vault_fail["locked_until"] = time.time() + 60
+            _vault_fail["count"] = 0
+        raise
+    _vault_fail["count"] = 0
+    data["last_totp_counter"] = counter
+    _vault_save(data)  # 防重放计数落盘
+    return csv_text, data.get("meta") or {}, secret, data
+
+
+def distribute_from_vault(store, master_password, code, profile_ids,
+                          with_sites=True, now=None):
+    """解锁密码池并分发到勾选环境(复用 v0.6.2 分发流程)。"""
+    csv_text, meta, _secret, _data = _vault_unlock(
+        master_password, code, now=now)
+    try:
+        return distribute_password_pool(
+            store, csv_text, profile_ids,
+            sites=meta.get("sites") if with_sites else None)
+    finally:
+        csv_text = ""
+
+
+def update_vault(csv_text, master_password, code, sites=None, now=None):
+    """更新池子内容(双重验证后换新 CSV,主密码/动态码不变)。"""
+    _csv, meta, secret, _data = _vault_unlock(master_password, code, now=now)
+    data = _vault_build(csv_text, master_password, secret,
+                        sites if sites is not None else meta.get("sites"),
+                        meta.get("created_at"))
+    data["last_totp_counter"] = _data["last_totp_counter"]
+    _vault_save(data)
+    return vault_status()
+
+
+def change_vault_master(old_password, code, new_password, now=None):
+    """改主密码(双重验证;动态码绑定不变)。"""
+    _vault_check_master(new_password)
+    csv_text, meta, secret, data = _vault_unlock(old_password, code, now=now)
+    new_data = _vault_build(csv_text, new_password, secret,
+                            meta.get("sites"), meta.get("created_at"))
+    new_data["last_totp_counter"] = data["last_totp_counter"]
+    _vault_save(new_data)
+    return vault_status()
+
+
+def rebind_vault_totp(master_password, old_code, new_secret_b32, new_code,
+                      now=None):
+    """重新绑定动态码(旧双重验证 + 新码验证,主密码不变)。"""
+    csv_text, meta, _secret, data = _vault_unlock(
+        master_password, old_code, now=now)
+    new_secret = _totp_secret_from_b32(new_secret_b32)
+    counter = _totp_verify(new_secret, new_code, now=now)
+    if counter is None:
+        raise ValueError("新动态码不对:确认已把新密钥加进 2FAS")
+    new_data = _vault_build(csv_text, master_password, new_secret,
+                            meta.get("sites"), meta.get("created_at"))
+    new_data["last_totp_counter"] = counter
+    _vault_save(new_data)
+    return vault_status()
+
+
+def clear_vault(master_password, code, now=None):
+    """清空池子(双重验证后覆写删除池子文件)。"""
+    _vault_unlock(master_password, code, now=now)
+    _shred_file(_vault_path())
+    return {"exists": False}
+
+
 # ---------------------------------------------------------------- 节点测速
 # 测速目标:generate_204 测通断/延迟,ip-api 查出口 IP+归属(失败降级
 # ipify 只查 IP)。都经该节点核心的本地 SOCKS5 入站发出,不泄露节点
@@ -2958,7 +3307,9 @@ def export_backup(store):
                     json.dumps(store, ensure_ascii=False, indent=2))
         zf.writestr("BACKUP-README.txt",
                     "小葭多账号隔离浏览器备份。profiles.json 含节点链接密钥,"
-                    "请妥善保管,不要发给别人。\n")
+                    "请妥善保管,不要发给别人。\n"
+                    "注意:加密密码池(password-vault.json)不在备份里,"
+                    "换机后需重新建池。\n")
         for p in store["profiles"]:
             root = PROFILES_ROOT / p["id"]
             if not root.is_dir():
@@ -4253,6 +4604,7 @@ class Handler(BaseHTTPRequestHandler):
                              "custom_proxy_domains":
                                  store.get("custom_proxy_domains") or [],
                              "rulesets": rulesets_status(),
+                             "vault": vault_status(),
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
         elif path == "/api/core/download":
             self._send_json(dict(_core_download))
@@ -4366,6 +4718,47 @@ class Handler(BaseHTTPRequestHandler):
                     store, body.get("csv_text", ""),
                     body.get("profile_ids"), body.get("sites"))
                 self._send_json({"ok": True, **result})
+            elif path.startswith("/api/password-vault/"):
+                # 加密密码池:主密码+动态码双重解锁,密码明文只进内存
+                action = path.rsplit("/", 1)[-1]
+                if action == "totp-secret":
+                    self._send_json({"ok": True, **vault_new_totp_secret()})
+                elif action == "create":
+                    self._send_json({"ok": True, "vault": create_vault(
+                        body.get("csv_text", ""),
+                        body.get("master_password", ""),
+                        body.get("totp_secret", ""), body.get("code", ""),
+                        body.get("sites"))})
+                elif action == "distribute":
+                    with _lock:
+                        store = load_store()
+                    result = distribute_from_vault(
+                        store, body.get("master_password", ""),
+                        body.get("code", ""), body.get("profile_ids"),
+                        with_sites=body.get("with_sites", True))
+                    self._send_json({"ok": True, **result})
+                elif action == "update":
+                    self._send_json({"ok": True, "vault": update_vault(
+                        body.get("csv_text", ""),
+                        body.get("master_password", ""),
+                        body.get("code", ""), body.get("sites"))})
+                elif action == "change-master":
+                    self._send_json({"ok": True, "vault": change_vault_master(
+                        body.get("master_password", ""),
+                        body.get("code", ""),
+                        body.get("new_master_password", ""))})
+                elif action == "rebind-totp":
+                    self._send_json({"ok": True, "vault": rebind_vault_totp(
+                        body.get("master_password", ""),
+                        body.get("code", ""),
+                        body.get("totp_secret", ""),
+                        body.get("new_code", ""))})
+                elif action == "clear":
+                    self._send_json({"ok": True, "vault": clear_vault(
+                        body.get("master_password", ""),
+                        body.get("code", ""))})
+                else:
+                    return self._send_json({"error": "not found"}, 404)
             elif path == "/api/groups/action":
                 action = str(body.get("action", ""))
                 if action not in ("launch", "stop"):
@@ -4615,6 +5008,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .btn-ghost:hover{border-color:var(--blue);color:var(--blue)}
 .btn-exit{background:#fff;border:1px solid #fecaca;color:#dc2626;font-weight:600}
 .btn-exit:hover{background:#fef2f2;border-color:#dc2626}
+.btn-exit-top{position:absolute;top:18px;right:22px;z-index:3;background:rgba(255,255,255,.16);border:1.5px solid rgba(255,255,255,.75);color:#fff;font-weight:700;font-size:15px;padding:10px 26px;border-radius:999px;backdrop-filter:blur(6px)}
+.btn-exit-top:hover{background:#dc2626;border-color:#dc2626}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:14px;margin-top:16px}
 .card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:14px 16px 12px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative}
 .card::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:var(--c,var(--blue))}
@@ -4705,8 +5100,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 .siterow-form{flex-wrap:wrap}.siterow-form input{flex:1 1 42%}
 }
 </style></head><body>
-<header class="hero"><div><h1>小葭多账号隔离浏览器 <span style="font-size:16px;opacity:.85">v__XPB_VERSION__</span></h1>
-<p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 不存密码 · 不联网上报</p></div></header>
+<header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span style="font-size:16px;opacity:.85">v__XPB_VERSION__</span></h1>
+<p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 密码池主密码+动态码加密 · 不联网上报</p></div></header>
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
 <input class="search" id="searchBox" placeholder="搜索环境(名称/分组/账号/备注)" oninput="renderProfiles()">
@@ -4719,7 +5114,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn-ghost" onclick="openPwPool()">公用密码池</button>
 <input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
 <button class="btn" onclick="openForm()">＋ 新建环境</button>
-<button class="btn-exit" onclick="shutdownApp()">退出</button></div>
+</div>
 <div id="groups"></div>
 <div class="empty" id="empty" style="display:none">还没有环境,点「新建环境」创建第一个吧</div>
 </main>
@@ -4783,6 +5178,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label class="checkrow"><input type="checkbox" id="f_fingerprint" checked>指纹伪装(Canvas/WebGL/Audio/屏幕等微扰,每环境固定种子,同环境每次一致)</label>
 <div class="row"><div><label>语言</label><input id="f_lang" placeholder="如:en-US / zh-CN"></div>
 <div><label>时区</label><input id="f_timezone" placeholder="如:America/New_York"></div></div>
+<div id="f_vault_row" style="display:none"><label class="checkrow"><input type="checkbox" id="f_vault_import">保存后从加密密码池导入全部密码(要输主密码+动态码)</label></div>
 <div class="row"><div><label>User-Agent(空=默认)</label><input id="f_user_agent" placeholder="留空用浏览器默认 UA"></div>
 <div><label>备注</label><input id="f_note" placeholder="给自己看的备注"></div></div>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlg.close()">取消</button>
@@ -4843,7 +5239,10 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <input type="file" id="pwCsvFile" accept=".csv,text/csv" style="display:none" onchange="pwCsvSites(this)">
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgPw.close()">关闭</button></div></form></dialog>
 <dialog id="dlgPwPool" class="mid"><form class="form" method="dialog">
-<div class="dlg-head"><h2>公用密码池 · 一键分发</h2><p class="hint">一份 CSV 导一次,分发到勾选的多个环境</p><button type="button" class="dlg-x" title="关闭" onclick="closePwPool()">✕</button></div>
+<div class="dlg-head"><h2>公用密码池</h2><p class="hint">加密保存一份,主密码+动态码双重解锁分发;也可一次性分发不保存</p><button type="button" class="dlg-x" title="关闭" onclick="closePwPool()">✕</button></div>
+<div class="sect">加密密码池(主密码 + 2FAS 动态码)</div>
+<div id="vaultBox"></div>
+<div class="sect">一次性分发(不保存)</div>
 <p class="hint" style="line-height:1.9">
 <b>第 1 步 · 导出:</b>在日常 Chrome「设置 → 自动填充和密码 → Google 密码管理器 → 设置」点「导出密码」,保存 CSV(会要求输开机密码)。<br>
 <b>第 2 步 · 选文件:</b>点下面选刚导出的 CSV,勾选要分发的环境,点「开始分发」。工具逐个打开环境自动导入;个别环境没自动走通会打开导入页,自己点「导入密码」选源 CSV 即可。<br>
@@ -4858,6 +5257,14 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div id="pwPoolResults"></div>
 <div class="foot"><button type="button" class="btn-ghost" onclick="closePwPool()">关闭</button>
 <button type="button" class="btn" id="btnPwPoolGo" onclick="pwPoolDistribute(this)" disabled>开始分发</button></div></form></dialog>
+<dialog id="dlgVaultUnlock" class="mid"><form class="form" method="dialog">
+<div class="dlg-head"><h2>解锁密码池导入</h2><p class="hint" id="vaultUnlockHint"></p><button type="button" class="dlg-x" title="关闭" onclick="dlgVaultUnlock.close()">✕</button></div>
+<label>主密码</label><input type="password" id="vu_master" autocomplete="current-password">
+<label>2FAS 动态码(6 位)</label><input id="vu_code" inputmode="numeric" maxlength="6" placeholder="打开 2FAS 看当前码">
+<label class="checkrow"><input type="checkbox" id="vu_sites" checked>顺便生成网站+账号备注行</label>
+<p class="hint">主密码和动态码都对才解锁;同一个动态码只能用一次,输错多次会锁定 60 秒。</p>
+<div class="foot"><button type="button" class="btn-ghost" onclick="dlgVaultUnlock.close()">取消</button>
+<button type="button" class="btn" id="btnVaultUnlock" onclick="vaultUnlockGo(this)">解锁并导入</button></div></form></dialog>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
@@ -4877,7 +5284,7 @@ const PALETTE=['#2563eb','#16a34a','#ea580c','#9333ea','#dc2626','#eab308','#924
 $('f_colors').innerHTML=PALETTE.map(c=>`<label><input type="radio" name="f_color" value="${c}"><span class="sw" style="background:${c}"></span></label>`).join('');
 async function load(){
   if(loadBusy)return;loadBusy=true;
-  try{const d=await api('/api/profiles');profiles=d.profiles;
+  try{const d=await api('/api/profiles');profiles=d.profiles;vaultInfo=d.vault||{exists:false};
   $('browserInfo').textContent=d.browser_path?('浏览器:'+(d.browser_label?d.browser_label+' · ':'')+d.browser_path)
     :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在设置里点「选择…」选浏览器');
   $('browserInfo').title=$('browserInfo').textContent;
@@ -4950,6 +5357,7 @@ function renderProfiles(){
       <span class="moremenu" id="more-${p.id}">
         ${p.has_subscription?`<button onclick="refreshSub('${p.id}',this)">刷新订阅</button>`:''}
         <button onclick="openPwImport('${p.id}')">导入 Chrome 密码</button>
+        <button onclick="openVaultUnlock(['${p.id}'])">从密码池导入</button>
         <button onclick="cloneProfile('${p.id}')">复制环境</button>
         <button onclick="clearCache('${p.id}')">清理缓存</button>
         <button class="danger" onclick="del('${p.id}')">删除环境</button>
@@ -5098,8 +5506,9 @@ function openPwPool(){
     `<label class="checkrow"><input type="checkbox" class="pwPoolEnv" value="${p.id}" checked>${esc(p.name)}${p.group?' · '+esc(p.group):''}</label>`).join('')
     :'<p class="hint">还没有环境,先新建环境</p>';
   $('pwPoolResults').innerHTML='';
+  renderVaultBox();
   dlgPwPool.showModal()}
-function closePwPool(){pwPoolCsv='';pwPoolSiteRows=[];  // 明文只留页面内存,关弹窗即清
+function closePwPool(){pwPoolCsv='';pwPoolSiteRows=[];vaultNewSecret='';  // 明文只留页面内存,关弹窗即清
   $('pwPoolInfo').textContent='还没选文件';$('btnPwPoolGo').disabled=true;
   dlgPwPool.close()}
 async function pwPoolPick(input){
@@ -5139,6 +5548,153 @@ async function pwPoolDistribute(btn){
   finally{pwPoolCsv='';pwPoolSiteRows=[];  // 分发完页面内存里的明文也清掉
     $('pwPoolInfo').textContent='已分发,明文已从页面内存清除;要再分发重新选文件';
     btn.disabled=true;btn.textContent='开始分发';load()}}
+let vaultInfo={exists:false},vaultNewSecret='',vaultUnlockIds=[];
+function renderVaultBox(){
+  const box=$('vaultBox');if(!box)return;
+  if(!vaultInfo.exists){box.innerHTML=`
+    <p class="hint" style="line-height:1.9">还没建池。建池后密码 CSV 加密存在本机,以后新建环境勾选一下、输主密码+动态码就自动导入全部密码,不用再导 CSV。<br>
+    <b>第 1 步:</b>在下面「一次性分发」区选导出的 CSV(只选文件,先别点分发)。<br>
+    <b>第 2 步:</b>设主密码(至少 8 位,别跟别的账号共用;<b style="color:#dc2626">忘了池子作废</b>)。<br>
+    <b>第 3 步:</b>点「生成动态码密钥」,把密钥手动加进 2FAS(选手动输入密钥),输当前 6 位码验证,点「建池保存」。建完立刻删除源 CSV。</p>
+    <label>主密码</label><input type="password" id="v_master_new" autocomplete="new-password">
+    <label>再输一遍主密码</label><input type="password" id="v_master_new2" autocomplete="new-password">
+    <button type="button" class="btn-ghost" style="margin-top:10px" onclick="vaultGenSecret(this)">生成动态码密钥</button>
+    <div id="v_secret_box"></div>
+    <label>2FAS 当前动态码(6 位)</label><input id="v_code_new" inputmode="numeric" maxlength="6">
+    <button type="button" class="btn" style="margin-top:10px" onclick="vaultCreate(this)">建池保存</button>`;
+    return}
+  if(vaultInfo.broken){box.innerHTML=`<p class="hint" style="color:#dc2626">${esc(vaultInfo.error||'密码池文件损坏')}</p>`;return}
+  box.innerHTML=`
+    <p class="hint">已建池:${vaultInfo.rows} 条密码${vaultInfo.updated_at?' · 更新于 '+new Date(vaultInfo.updated_at*1000).toLocaleString():''}。解锁要主密码+动态码,同一个码只能用一次。</p>
+    ${(vaultInfo.sites||[]).length?`<div class="nodelist">${vaultInfo.sites.map(x=>`<div class="noderow"><span class="grow">${esc(String(x.url).replace(/^https?:\/\//,''))}${x.account?' · '+esc(x.account):''}</span></div>`).join('')}</div>`:''}
+    <label>主密码</label><input type="password" id="v_master" autocomplete="current-password">
+    <label>2FAS 动态码(6 位)</label><input id="v_code" inputmode="numeric" maxlength="6">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+    <button type="button" class="btn" onclick="vaultDistribute(this)">解锁分发到勾选环境</button>
+    <button type="button" class="btn-ghost" onclick="vaultUpdate(this)">更新池子(用下面选的 CSV)</button>
+    </div>
+    <label>新主密码(改主密码时填,至少 8 位)</label><input type="password" id="v_master_change" autocomplete="new-password">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+    <button type="button" class="btn-ghost" onclick="vaultChangeMaster(this)">改主密码</button>
+    <button type="button" class="btn-ghost" onclick="vaultGenSecret(this,true)">重新绑定动态码</button>
+    <button type="button" class="btn-ghost" onclick="vaultClear(this)">清空池子</button>
+    </div>
+    <div id="v_secret_box"></div>
+    <p class="hint">备份导出不含密码池,换机要重新建池。主密码忘了池子作废,只能清空重建。</p>`;
+}
+async function vaultGenSecret(btn,rebind){
+  try{const d=await api('/api/password-vault/totp-secret',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    vaultNewSecret=d.secret;
+    $('v_secret_box').innerHTML=`<p class="hint" style="line-height:1.9">把这个密钥手动加进 2FAS(添加账号 → 手动输入密钥):<br>
+      <b style="font-size:16px;letter-spacing:1px">${esc(d.secret)}</b>
+      <button type="button" class="copybtn" onclick="copyText('${esc(d.secret.replace(/ /g,''))}')">复制</button><br>
+      ${rebind?'加好后在下面输新动态码,点「确认重新绑定」(上面主密码+旧动态码也要填)。':'加好后输当前动态码,点「建池保存」。'}密钥只显示这一次,别截图外传。</p>
+      ${rebind?'<label>新动态码(6 位)</label><input id="v_code_rebind" inputmode="numeric" maxlength="6">'
+              +'<button type="button" class="btn" style="margin-top:10px" onclick="vaultRebind(this)">确认重新绑定</button>':''}`;
+  }catch(e){toast(e.message)}}
+function vaultCreds(){return{master_password:($('v_master')||{}).value||'',
+  code:($('v_code')||{}).value||''}}
+async function vaultCreate(btn){
+  if(!pwPoolCsv){toast('先在下面选导出的 CSV 文件');return}
+  const m1=$('v_master_new').value,m2=$('v_master_new2').value;
+  if(m1.length<8){toast('主密码至少 8 位');return}
+  if(m1!==m2){toast('两次主密码不一致');return}
+  if(!vaultNewSecret){toast('先点「生成动态码密钥」并加进 2FAS');return}
+  btn.disabled=true;btn.textContent='建池中…';
+  try{const d=await api('/api/password-vault/create',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({csv_text:pwPoolCsv,master_password:m1,
+        totp_secret:vaultNewSecret,code:$('v_code_new').value.trim(),
+        sites:pwPoolSiteRows})});
+    vaultInfo=d.vault;vaultNewSecret='';pwPoolCsv='';pwPoolSiteRows=[];
+    $('pwPoolInfo').textContent='已建池,明文已从页面内存清除';
+    $('btnPwPoolGo').disabled=true;
+    renderVaultBox();toast('密码池建好了!现在立刻删除源 CSV 明文文件');
+  }catch(e){toast(e.message)}
+  btn.disabled=false;btn.textContent='建池保存'}
+async function vaultDistribute(btn){
+  const ids=[...document.querySelectorAll('.pwPoolEnv:checked')].map(x=>x.value);
+  if(!ids.length){toast('至少勾选一个环境');return}
+  btn.disabled=true;btn.textContent='解锁分发中…';
+  try{const d=await api('/api/password-vault/distribute',{method:'POST',
+      timeoutMs:120000+ids.length*90000,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...vaultCreds(),profile_ids:ids,
+        with_sites:$('pwPoolSites').checked})});
+    const mark={ok:'✔',manual:'⚠ 需手动',fail:'✘'};
+    $('pwPoolResults').innerHTML='<div class="sect">分发结果</div>'
+      +d.results.map(r=>`<p class="hint">${mark[r.status]||''} ${esc(r.name)}:${esc(r.message)}</p>`).join('');
+    if($('v_code'))$('v_code').value='';
+    toast('分发完成');load();
+  }catch(e){toast(e.message)}
+  btn.disabled=false;btn.textContent='解锁分发到勾选环境'}
+async function vaultUpdate(btn){
+  if(!pwPoolCsv){toast('先在下面选新的 CSV 文件');return}
+  if(!confirm('用新 CSV 更新密码池?旧内容会被覆盖。'))return;
+  btn.disabled=true;
+  try{const d=await api('/api/password-vault/update',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...vaultCreds(),csv_text:pwPoolCsv,
+        sites:pwPoolSiteRows})});
+    vaultInfo=d.vault;pwPoolCsv='';pwPoolSiteRows=[];
+    $('pwPoolInfo').textContent='已更新池子,明文已清除,记得删源 CSV';
+    $('btnPwPoolGo').disabled=true;renderVaultBox();toast('池子已更新,记得删除源 CSV');
+  }catch(e){toast(e.message)}
+  btn.disabled=false}
+async function vaultChangeMaster(btn){
+  const nm=$('v_master_change').value;
+  if(nm.length<8){toast('新主密码至少 8 位');return}
+  btn.disabled=true;
+  try{await api('/api/password-vault/change-master',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...vaultCreds(),new_master_password:nm})});
+    $('v_master').value='';$('v_code').value='';$('v_master_change').value='';
+    toast('主密码已改,下次用新主密码+新动态码');
+  }catch(e){toast(e.message)}
+  btn.disabled=false}
+async function vaultRebind(btn){
+  if(!vaultNewSecret){toast('先点「重新绑定动态码」生成新密钥');return}
+  btn.disabled=true;
+  try{await api('/api/password-vault/rebind-totp',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...vaultCreds(),totp_secret:vaultNewSecret,
+        new_code:$('v_code_rebind').value.trim()})});
+    vaultNewSecret='';$('v_secret_box').innerHTML='';
+    $('v_code').value='';toast('动态码已重新绑定,2FAS 里旧条目可删');
+  }catch(e){toast(e.message)}
+  btn.disabled=false}
+async function vaultClear(btn){
+  if(!confirm('清空密码池?加密保存的全部密码会被删除,不可恢复。'))return;
+  btn.disabled=true;
+  try{const d=await api('/api/password-vault/clear',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(vaultCreds())});
+    vaultInfo=d.vault;renderVaultBox();toast('密码池已清空');load();
+  }catch(e){toast(e.message)}
+  btn.disabled=false}
+function openVaultUnlock(ids){
+  if(!vaultInfo.exists){toast('还没建密码池,先在工具栏「公用密码池」里建池');openPwPool();return}
+  vaultUnlockIds=ids;
+  const names=ids.map(id=>{const p=profiles.find(x=>x.id===id);return p?p.name:id});
+  $('vaultUnlockHint').textContent='导入到:'+names.join('、')+'(共 '+vaultInfo.rows+' 条密码)';
+  $('vu_master').value='';$('vu_code').value='';
+  dlgVaultUnlock.showModal()}
+async function vaultUnlockGo(btn){
+  btn.disabled=true;btn.textContent='解锁导入中…';
+  try{const d=await api('/api/password-vault/distribute',{method:'POST',
+      timeoutMs:120000+vaultUnlockIds.length*90000,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({master_password:$('vu_master').value,
+        code:$('vu_code').value.trim(),profile_ids:vaultUnlockIds,
+        with_sites:$('vu_sites').checked})});
+    $('vu_master').value='';$('vu_code').value='';
+    dlgVaultUnlock.close();
+    const mark={ok:'✔',manual:'⚠ 需手动',fail:'✘'};
+    toast(d.results.map(r=>(mark[r.status]||'')+r.name+':'+r.message).join(';'));
+    load();
+  }catch(e){toast(e.message)}
+  btn.disabled=false;btn.textContent='解锁并导入'}
 async function groupAct(group,action){
   try{const d=await api('/api/groups/action',{method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -5150,7 +5706,7 @@ async function groupAct(group,action){
   }catch(e){toast(e.message)}
   setTimeout(load,600)}
 async function exportBackup(){
-  if(!confirm('导出备份 zip:含全部环境配置、节点链接密钥和登录态。\n⚠ 备份文件等于账号钥匙,请妥善保管,不要发给别人。\n建议先关闭所有环境窗口再导出(运行中个别文件可能被锁定跳过)。\n\n继续导出?'))return;
+  if(!confirm('导出备份 zip:含全部环境配置、节点链接密钥和登录态。\n⚠ 备份文件等于账号钥匙,请妥善保管,不要发给别人。\n加密密码池不在备份里,换机需重新建池。建议先关闭所有环境窗口再导出(运行中个别文件可能被锁定跳过)。\n\n继续导出?'))return;
   try{const r=await fetch('/api/backup/export',{headers:{'X-XPB-Token':TOKEN}});
     if(!r.ok)throw new Error('导出失败');
     const blob=await r.blob();
@@ -5222,7 +5778,10 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   document.querySelector(`input[name=f_color][value="${color}"]`).checked=true;
   const mode=p.proxy_mode||(p.has_node?'node':(p.proxy?'manual':'none'));
   document.querySelector(`input[name=proxy_mode][value=${mode}]`).checked=true;
-  toggleMode();dlg.showModal()}
+  toggleMode();
+  $('f_vault_row').style.display=(!id&&vaultInfo.exists)?'block':'none';
+  $('f_vault_import').checked=false;
+  dlg.showModal()}
 async function saveProfile(e){e.preventDefault();
   const body={};for(const k of['name','group','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
@@ -5243,9 +5802,12 @@ async function saveProfile(e){e.preventDefault();
   const actNode=formNodes.find(n=>n.active&&!removeNodeIds.has(n.id));
   if(actNode)body.active_node_id=actNode.id;
   try{const id=$('f_id').value;
-    await api(id?'/api/profiles/'+id:'/api/profiles',
+    const wantVault=!id&&vaultInfo.exists&&$('f_vault_import').checked;
+    const d=await api(id?'/api/profiles/'+id:'/api/profiles',
       {method:id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    dlg.close();toast('已保存');load()}catch(err){toast(err.message)}return false}
+    dlg.close();toast('已保存');await load();
+    if(wantVault&&d.profile)openVaultUnlock([d.profile.id]);
+  }catch(err){toast(err.message)}return false}
 async function del(id){const p=profiles.find(x=>x.id===id);
   if(!confirm(`删除环境「${p.name}」?\n点确定只删列表;随后会再问要不要连登录数据一起删。`))return;
   const wipe=confirm('连这个环境的登录数据(Cookie 等)一起删除吗?\n确定=一起删(不可恢复),取消=保留数据');

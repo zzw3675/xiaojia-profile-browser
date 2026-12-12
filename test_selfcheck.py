@@ -247,6 +247,148 @@ def unit_tests():
     _dump = json.dumps(_pool_store) + json.dumps(_out)
     assert "POOL_SECRET" not in _dump, "密码绝不进配置/结果"
     assert _pool_store["profiles"][0]["sites"][-1]["account"] == "wz"
+    # ---- v0.6.4 加密密码池:主密码+动态码双重解锁
+    # AEAD RFC 8439 官方向量 + TOTP RFC 6238 向量
+    _k = bytes.fromhex(
+        "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    _nonce = bytes.fromhex("070000004041424344454647")
+    _aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+    _pt = (b"Ladies and Gentlemen of the class of '99: If I could offer "
+           b"you only one tip for the future, sunscreen would be it.")
+    _otk = app._chacha20_block(_k, 0, _nonce)[:32]
+    _ct = app._chacha20_xor(_k, _nonce, _pt, counter=1)
+    import struct as _st
+    _mac = (_aad + b"\0" * 4 + _ct + b"\0" * ((16 - len(_ct) % 16) % 16)
+            + _st.pack("<QQ", len(_aad), len(_ct)))
+    assert app._poly1305_mac(_otk, _mac).hex() == \
+        "1ae10b594f09e26a7e902ecbd0600691"
+    assert app._aead_decrypt(
+        _k, _nonce, _ct, bytes.fromhex("1ae10b594f09e26a7e902ecbd0600691"),
+        _aad) == _pt
+    assert app._totp_code(b"12345678901234567890", 1, digits=8) == "94287082"
+    assert app._totp_code(b"12345678901234567890", 1) == "287082"
+    # 建池/解锁全流程(固定时间步,临时数据目录)
+    _old_data2 = app.DATA_DIR
+    app.DATA_DIR = Path(tempfile.mkdtemp(prefix="xpb-vault-"))
+    app._vault_fail.update(count=0, locked_until=0.0)
+    try:
+        _now = 1_700_000_000  # 固定时间
+        _gen = app.vault_new_totp_secret()
+        _secret = app._totp_secret_from_b32(_gen["secret"])
+        _code = app._totp_code(_secret, int(_now // 30))
+        _vcsv = ("name,url,username,password\n"
+                 "GitHub,https://github.com,wz,VAULT_SECRET_1\n"
+                 "Hark,https://hark.com,wz@x.com,VAULT_SECRET_2\n")
+        # 错动态码建不了池;主密码太短也不行
+        for _args in ((_vcsv, "master-pass-1", _gen["secret"], "000000"),
+                      (_vcsv, "short", _gen["secret"], _code)):
+            try:
+                app.create_vault(*_args, now=_now)
+                raise AssertionError("坏建池应被拒绝")
+            except ValueError:
+                pass
+        _stt = app.create_vault(
+            _vcsv, "master-pass-1", _gen["secret"], _code,
+            sites=[{"url": "https://github.com", "account": "wz",
+                    "password": "VAULT_SECRET_1"}], now=_now)
+        assert _stt["exists"] and _stt["rows"] == 2
+        assert _stt["sites"] == [{"url": "https://github.com",
+                                  "account": "wz"}]
+        _raw = app._vault_path().read_text(encoding="utf-8")
+        assert "VAULT_SECRET" not in _raw, "池子文件不该有密码明文"
+        assert _gen["secret"].replace(" ", "") not in _raw.replace(" ", ""), \
+            "TOTP 密钥不该明文落盘"
+        assert "master-pass-1" not in _raw
+        # 防重放:建池用过的码不能再解锁
+        try:
+            app._vault_unlock("master-pass-1", _code, now=_now)
+            raise AssertionError("重放动态码应被拒绝")
+        except ValueError as e:
+            assert "动态码" in str(e)
+        # 错主密码 / 错动态码分别报错
+        _now2 = _now + 30
+        _code2 = app._totp_code(_secret, int(_now2 // 30))
+        try:
+            app._vault_unlock("wrong-pass-1", _code2, now=_now2)
+            raise AssertionError("错主密码应被拒绝")
+        except ValueError as e:
+            assert "主密码" in str(e)
+        try:
+            app._vault_unlock("master-pass-1", "000000", now=_now2)
+            raise AssertionError("错动态码应被拒绝")
+        except ValueError as e:
+            assert "动态码" in str(e)
+        # 正确双重解锁拿到原文
+        _got, _meta, _sec, _data = app._vault_unlock(
+            "master-pass-1", _code2, now=_now2)
+        assert _got == _vcsv and _sec == _secret
+        # 从池子分发:假分发函数捕获 CSV,验证解锁后喂对内容
+        _now3 = _now2 + 30
+        _code3 = app._totp_code(_secret, int(_now3 // 30))
+        _orig_dist = app.distribute_password_pool
+        _captured = {}
+        try:
+            def _fake_dist(store, csv_text, profile_ids, sites=None):
+                _captured["csv"] = csv_text
+                _captured["ids"] = profile_ids
+                _captured["sites"] = sites
+                return {"rows": 2, "results": []}
+            app.distribute_password_pool = _fake_dist
+            app.distribute_from_vault(
+                {"profiles": []}, "master-pass-1", _code3, ["p1"], now=_now3)
+        finally:
+            app.distribute_password_pool = _orig_dist
+        assert _captured["csv"] == _vcsv and _captured["ids"] == ["p1"]
+        assert _captured["sites"][0]["account"] == "wz"
+        # 更新池子 / 改主密码 / 重新绑定 / 清空(每步新动态码)
+        _t = _now3
+        def _next_code(secret=_secret):
+            nonlocal _t
+            _t += 30
+            return app._totp_code(secret, int(_t // 30)), _t
+        _c, _t = _next_code()
+        _vcsv2 = _vcsv + "X,https://x.example.com,u,VAULT_SECRET_3\n"
+        assert app.update_vault(_vcsv2, "master-pass-1", _c,
+                                sites=[], now=_t)["rows"] == 3
+        _c, _t = _next_code()
+        app.change_vault_master("master-pass-1", _c, "master-pass-2", now=_t)
+        _c, _t = _next_code()
+        try:
+            app._vault_unlock("master-pass-1", _c, now=_t)
+            raise AssertionError("旧主密码应失效")
+        except ValueError:
+            pass
+        _gen2 = app.vault_new_totp_secret()
+        _secret2 = app._totp_secret_from_b32(_gen2["secret"])
+        _c, _t = _next_code()
+        _c2 = app._totp_code(_secret2, int(_t // 30))
+        app.rebind_vault_totp("master-pass-2", _c, _gen2["secret"], _c2,
+                              now=_t)
+        _t += 30
+        _c3 = app._totp_code(_secret2, int(_t // 30))
+        _got2, _, _, _ = app._vault_unlock("master-pass-2", _c3, now=_t)
+        assert _got2 == _vcsv2
+        _t += 30
+        _c4 = app._totp_code(_secret2, int(_t // 30))
+        assert app.clear_vault("master-pass-2", _c4, now=_t) == \
+            {"exists": False}
+        assert not app._vault_path().exists()
+        assert app.vault_status() == {"exists": False}
+        # 备份导出不含池子文件
+        _c, _t = _next_code(_secret2)
+        app.create_vault(_vcsv, "master-pass-9", _gen2["secret"], _c,
+                         now=_t)
+        _zip_name, _ = app.export_backup({"profiles": []})
+        try:
+            with __import__("zipfile").ZipFile(_zip_name) as _zf:
+                assert not any("vault" in n for n in _zf.namelist()), \
+                    "备份不该含密码池"
+                assert "密码池" in _zf.read("BACKUP-README.txt").decode()
+        finally:
+            os.unlink(_zip_name)
+    finally:
+        app.DATA_DIR = _old_data2
+        app._vault_fail.update(count=0, locked_until=0.0)
     # 假 CDP 密码页:验证自动导入全流程(点导入->拦截选择框->喂文件->报成功)
     import hashlib as _hl2
     import socket as _sk2
@@ -1259,10 +1401,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.3"
+        assert call("GET", "/api/health")["version"] == "0.6.4"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.3" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.4" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
@@ -1303,6 +1445,65 @@ def main():
             raise AssertionError("密码池分发无令牌应 403")
         except Exception as e:
             assert getattr(e, "code", None) == 403, e
+        # ---- v0.6.4 加密密码池接口:建池/错码拒绝/状态不回显/清空
+        for mark in ("dlgVaultUnlock", "openVaultUnlock", "renderVaultBox",
+                     "f_vault_import", "主密码+动态码", "从密码池导入",
+                     "btn-exit-top"):
+            assert mark in index, f"密码池界面标记缺失:{mark}"
+        assert call("GET", "/api/profiles")["vault"] == {"exists": False}
+        _gen = call("POST", "/api/password-vault/totp-secret", {})
+        assert _gen["secret"] and _gen["otpauth"].startswith("otpauth://")
+        import base64 as _b64, hashlib as _hl, hmac as _hm, struct as _st2
+        _sec = _b64.b32decode(_gen["secret"].replace(" ", ""))
+        def _code_at(t):
+            _d = _hm.new(_sec, _st2.pack(">Q", int(t // 30)),
+                         _hl.sha1).digest()
+            _o = _d[-1] & 0x0F
+            return str((_st2.unpack(">I", _d[_o:_o + 4])[0] & 0x7FFFFFFF)
+                       % 1000000).zfill(6)
+        _vcsv = ("name,url,username,password\n"
+                 "GitHub,https://github.com,wz,API_VAULT_SECRET\n")
+        try:
+            call("POST", "/api/password-vault/create",
+                 {"csv_text": _vcsv, "master_password": "master-pass-1",
+                  "totp_secret": _gen["secret"], "code": "000000"})
+            raise AssertionError("错动态码建池应 400")
+        except Exception as e:
+            assert getattr(e, "code", None) == 400, e
+        _created = call("POST", "/api/password-vault/create",
+                        {"csv_text": _vcsv,
+                         "master_password": "master-pass-1",
+                         "totp_secret": _gen["secret"],
+                         "code": _code_at(time.time()),
+                         "sites": [{"url": "https://github.com",
+                                    "account": "wz"}]})
+        assert _created["vault"]["rows"] == 1
+        assert "API_VAULT_SECRET" not in json.dumps(_created)
+        _vst = call("GET", "/api/profiles")["vault"]
+        assert _vst["exists"] and _vst["rows"] == 1
+        assert "API_VAULT_SECRET" not in json.dumps(_vst)
+        _req3 = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/password-vault/clear",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(_req3, timeout=5)
+            raise AssertionError("清空池子无令牌应 403")
+        except Exception as e:
+            assert getattr(e, "code", None) == 403, e
+        # 等下一个时间步的新码再清空(防重放)
+        _wait = 30 - (time.time() % 30) + 0.2
+        if _wait > 8:
+            # 不真等太久:用下一时间步的码(容错 ±1 步可通过)
+            _clear_code = _code_at(time.time() + 30)
+        else:
+            time.sleep(_wait)
+            _clear_code = _code_at(time.time())
+        _cleared = call("POST", "/api/password-vault/clear",
+                        {"master_password": "master-pass-1",
+                         "code": _clear_code})
+        assert _cleared["vault"] == {"exists": False}
+        assert call("GET", "/api/profiles")["vault"] == {"exists": False}
         # ---- v0.6.1 清理缓存接口:统计→确认→清理,登录态保留;全部清理
         _cp2 = call("POST", "/api/profiles", {"name": "缓存接口环境"})["profile"]
         _dir2 = tmp / "data" / "profiles" / _cp2["id"]
