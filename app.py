@@ -12,14 +12,18 @@ sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
 - 只监听 127.0.0.1,不对外提供服务(节点核心的本地入站同样只听 127.0.0.1)
 - 不存账号密码 / TOTP(干脆不做密码保险库);节点链接含密钥,只存本地
   配置文件(权限收紧 600),界面打码,接口不回显
-- 不联网上报、无遥测、无自动更新
+- 不联网上报、无遥测、无自动更新;唯一联网动作是用户在设置里点
+  「一键下载核心」时,从 sing-box 官方 GitHub 下载并校验 SHA256
 - 配置只存本地 JSON(data/profiles.json)
 
 只用 Python 标准库,免装依赖。Python 3.9+ 即可。
 """
 import base64
+import hashlib
+import io
 import json
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -27,17 +31,19 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.2.0"
+VERSION = "0.2.2"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -205,6 +211,76 @@ def resolve_browser(store):
         return custom
     found = detect_browsers()
     return found[0][1] if found else ""
+
+
+def browser_label(path):
+    """按可执行文件名判断浏览器种类,给界面显示。"""
+    name = re.split(r"[\\/]", path or "")[-1].lower()
+    if name in ("chrome.exe", "chrome", "google-chrome", "google-chrome-stable"):
+        return "Google Chrome"
+    if name in ("msedge.exe", "msedge", "microsoft-edge", "microsoft edge"):
+        return "Microsoft Edge"
+    if name in ("brave.exe", "brave", "brave-browser", "brave browser"):
+        return "Brave"
+    if "chromium" in name:
+        return "Chromium"
+    return "其他浏览器" if name else ""
+
+
+def _run_powershell(script, extra_env=None, timeout=300):
+    """跑固定脚本的 PowerShell。用户路径一律经环境变量传入,不拼进脚本,
+    防注入;输出强制 UTF-8,中文路径不乱码。"""
+    env = dict(os.environ, **(extra_env or {}))
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA",
+         "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True, timeout=timeout, env=env)
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def resolve_shortcut(path):
+    """把 .lnk 快捷方式解析成真实目标路径;非 .lnk 原样返回。"""
+    if not path.lower().endswith(".lnk"):
+        return path
+    if sys.platform.startswith("win"):
+        out = _run_powershell(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:XPB_LNK);"
+            "Write-Output $s.TargetPath",
+            {"XPB_LNK": path}, timeout=30)
+        if out:
+            return out.splitlines()[-1].strip()
+        raise ValueError("快捷方式解析失败,请直接选浏览器的 .exe 文件")
+    return path
+
+
+def pick_browser_file():
+    """弹本机文件选择对话框选浏览器 .exe/.lnk,返回路径;取消返回空串。
+    内嵌 embeddable Python 不含 tkinter,Windows 走 PowerShell
+    System.Windows.Forms.OpenFileDialog(系统自带)。"""
+    if sys.platform.startswith("win"):
+        out = _run_powershell(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d=New-Object System.Windows.Forms.OpenFileDialog;"
+            "$d.Title='选择浏览器(Chrome/Edge 的 exe 或桌面快捷方式)';"
+            "$d.Filter='浏览器程序或快捷方式 (*.exe;*.lnk)|*.exe;*.lnk|所有文件 (*.*)|*.*';"
+            "$d.InitialDirectory=[Environment]::GetFolderPath('Desktop');"
+            "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+            "{Write-Output $d.FileName}")
+        return out.splitlines()[-1].strip() if out else ""
+    if sys.platform == "darwin":
+        proc = subprocess.run(
+            ["osascript", "-e",
+             'POSIX path of (choose file with prompt "选择浏览器程序")'],
+            capture_output=True, timeout=300)
+        return proc.stdout.decode("utf-8", "replace").strip()
+    for cmd in (["zenity", "--file-selection", "--title=选择浏览器程序"],
+                ["kdialog", "--getopenfilename", os.path.expanduser("~")]):
+        if shutil.which(cmd[0]):
+            proc = subprocess.run(cmd, capture_output=True, timeout=300)
+            return proc.stdout.decode("utf-8", "replace").strip()
+    raise RuntimeError("这台机器没有可用的文件选择对话框,请手动填浏览器路径")
 
 
 # ---------------------------------------------------------------- 节点链接解析
@@ -494,7 +570,8 @@ def build_core_config(core_type, node, local_port):
 
 
 # ---------------------------------------------------------------- 核心探测与进程
-CORE_DOWNLOAD_HINT = ("没找到 sing-box/xray 核心。请下载 sing-box"
+CORE_DOWNLOAD_HINT = ("没找到 sing-box/xray 核心。请在「设置」里点一键下载,"
+                      "或手动下载 sing-box"
                       "(https://github.com/SagerNet/sing-box/releases)或 xray"
                       "(https://github.com/XTLS/Xray-core/releases),把可执行文件放进"
                       "本工具目录的 bin/ 文件夹,或在设置里填核心路径")
@@ -532,6 +609,122 @@ def detect_core(store):
         if found:
             return ctype, found
     return "", ""
+
+
+
+# 一键下载核心:版本与哈希钉死,下完校验 SHA256 才解压;只在用户点按钮时联网。
+# 直连不通时依次试本机常见代理端口(Throne 2080 / Clash 7890)。
+SINGBOX_VERSION = "1.14.9"
+SINGBOX_ASSETS = {
+    ("windows", "amd64"): ("sing-box-1.14.9-windows-amd64.zip",
+        "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"),
+    ("linux", "amd64"): ("sing-box-1.14.9-linux-amd64.tar.gz",
+        "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"),
+    ("darwin", "arm64"): ("sing-box-1.14.9-darwin-arm64.tar.gz",
+        "eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5"),
+    ("darwin", "amd64"): ("sing-box-1.14.9-darwin-amd64.tar.gz",
+        "fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6"),
+}
+_core_download = {"state": "idle", "percent": 0, "message": ""}
+
+
+def _singbox_asset():
+    system = {"win32": "windows", "linux": "linux", "darwin": "darwin"}.get(
+        sys.platform, sys.platform)
+    machine = platform.machine().lower()
+    machine = {"x86_64": "amd64", "amd64": "amd64",
+               "arm64": "arm64", "aarch64": "arm64"}.get(machine, machine)
+    asset = SINGBOX_ASSETS.get((system, machine))
+    if not asset:
+        raise RuntimeError(f"暂不支持自动下载:{system}/{machine},请手动下载核心放进 bin/")
+    return asset
+
+
+def _fetch_core_archive(url, expected_size):
+    """直连优先,失败试本机代理;返回完整字节,进度写进 _core_download。"""
+    routes = [None, "http://127.0.0.1:2080", "http://127.0.0.1:7890"]
+    errors = []
+    for route in routes:
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler(
+                    {"http": route, "https": route} if route else {}))
+            req = urllib.request.Request(url, headers={"User-Agent": "xiaojia-profile-browser"})
+            chunks, got = [], 0
+            with opener.open(req, timeout=30) as r:
+                total = int(r.headers.get("Content-Length") or 0) or expected_size
+                while True:
+                    chunk = r.read(1 << 18)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    got += len(chunk)
+                    if total:
+                        _core_download["percent"] = min(99, got * 100 // total)
+            return b"".join(chunks)
+        except Exception as e:  # 换下一条路
+            errors.append(f"{'直连' if route is None else route}:{e}")
+    raise RuntimeError("下载失败," + "; ".join(errors))
+
+
+def _install_core_archive(data, filename):
+    """校验后只抽 sing-box 本体、libcronet 与 LICENSE 到 bin/,其余不落盘。"""
+    wanted = ("sing-box", "sing-box.exe", "libcronet.dll", "libcronet.so",
+              "libcronet.dylib", "LICENSE")
+    members = {}
+    if filename.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for name in z.namelist():
+                base = Path(name).name
+                if base in wanted:
+                    members[base] = z.read(name)
+    else:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            for m in t.getmembers():
+                base = Path(m.name).name
+                if m.isfile() and base in wanted:
+                    members[base] = t.extractfile(m).read()
+    exe_name = "sing-box.exe" if sys.platform.startswith("win") else "sing-box"
+    if exe_name not in members:
+        raise RuntimeError("下载包里没找到 sing-box 本体")
+    for folder in (BASE_DIR / "bin", DATA_DIR / "bin"):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for base, blob in members.items():
+                tmp = folder / (base + ".tmp")
+                tmp.write_bytes(blob)
+                os.replace(tmp, folder / base)
+            if not sys.platform.startswith("win"):
+                (folder / exe_name).chmod(0o755)
+            return str(folder / exe_name)
+        except OSError:
+            continue
+    raise RuntimeError("bin/ 目录写不进去,请手动下载核心")
+
+
+def _download_core_worker():
+    try:
+        filename, sha256 = _singbox_asset()
+        url = (f"https://github.com/SagerNet/sing-box/releases/download/"
+               f"v{SINGBOX_VERSION}/{filename}")
+        _core_download.update(state="downloading", percent=0,
+                              message=f"正在下载 sing-box v{SINGBOX_VERSION}…")
+        data = _fetch_core_archive(url, 0)
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise RuntimeError("SHA256 校验不通过,已丢弃下载内容")
+        path = _install_core_archive(data, filename)
+        _core_download.update(state="done", percent=100,
+                              message=f"核心已就绪:{path}")
+    except Exception as e:
+        _core_download.update(state="error", percent=0, message=str(e))
+
+
+def start_core_download():
+    if _core_download["state"] == "downloading":
+        return dict(_core_download)
+    _core_download.update(state="downloading", percent=0, message="准备下载…")
+    threading.Thread(target=_download_core_worker, daemon=True).start()
+    return dict(_core_download)
 
 
 def start_core(store, profile, node):
@@ -837,10 +1030,14 @@ class Handler(BaseHTTPRequestHandler):
             core_type, core_path = detect_core(store)
             self._send_json({"profiles": profiles,
                              "browser_path": store.get("browser_path", ""),
+                             "browser_label": browser_label(
+                                 resolve_browser(store)),
                              "core_path": store.get("core_path", ""),
                              "core": {"found": bool(core_path), "type": core_type,
                                       "path": core_path},
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
+        elif path == "/api/core/download":
+            self._send_json(dict(_core_download))
         elif path == "/api/health":
             self._send_json({"ok": True, "app": APP_NAME, "version": VERSION})
         else:
@@ -888,11 +1085,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "created": len(created),
                                  "profiles": [public_profile(p) for p in created],
                                  "errors": errors})
+            elif path == "/api/core/download":
+                self._send_json(start_core_download())
+            elif path == "/api/settings/pick-browser":
+                # 弹本机文件对话框选浏览器(exe 或桌面快捷方式),选完自动保存
+                picked = pick_browser_file()
+                if not picked:
+                    return self._send_json({"ok": True, "cancelled": True})
+                target = resolve_shortcut(picked)
+                if not os.path.isfile(target):
+                    raise ValueError(f"选的文件不存在或快捷方式指向的目标不存在:{target}")
+                with _lock:
+                    store = load_store()
+                    store["browser_path"] = target
+                    save_store(store)
+                self._send_json({"ok": True, "cancelled": False,
+                                 "browser_path": target,
+                                 "browser_label": browser_label(target)})
             elif path == "/api/settings":
                 with _lock:
                     store = load_store()
                     if "browser_path" in body:
-                        store["browser_path"] = str(body.get("browser_path", "")).strip()
+                        bp = str(body.get("browser_path", "")).strip()
+                        store["browser_path"] = resolve_shortcut(bp) if bp else ""
                     if "core_path" in body:
                         store["core_path"] = str(body.get("core_path", "")).strip()
                     save_store(store)
@@ -1037,11 +1252,16 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 
 <dialog id="dlgSettings"><form class="form" method="dialog" onsubmit="return saveSettings(event)">
 <h2>设置</h2><p class="hint" id="detectedInfo"></p>
-<label>浏览器路径(留空=自动探测)</label><input id="s_browser_path" placeholder="如:C:\Program Files\Google\Chrome\Application\chrome.exe">
+<label>浏览器(留空=自动探测,推荐 Chrome)</label>
+<div style="display:flex;gap:8px"><input id="s_browser_path" style="flex:1" placeholder="点右边「选择…」选 Chrome/Edge 的 exe 或桌面快捷方式">
+<button type="button" class="btn-ghost" id="btnPickBrowser" onclick="pickBrowser()">选择…</button></div>
+<p class="hint" id="browserLabelInfo"></p>
 <label>节点核心路径(留空=自动探测 bin/ 文件夹与系统 PATH)</label>
 <input id="s_core_path" placeholder="如:C:\tools\sing-box.exe">
 <p class="hint" id="coreInfo"></p>
-<p class="hint">节点链接需要 sing-box 或 xray 核心转换(本工具不打包核心)。
+<button type="button" class="btn" id="btnCoreDl" onclick="downloadCore()">一键下载 sing-box 核心(约 32MB,官方 GitHub,校验哈希)</button>
+<p class="hint" id="coreDlInfo"></p>
+<p class="hint">节点链接需要 sing-box 或 xray 核心转换(本工具不打包核心)。也可以手动下载:
 下载:<a href="https://github.com/SagerNet/sing-box/releases" target="_blank" rel="noreferrer">sing-box</a>(支持全部协议,含 hysteria2)/
 <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noreferrer">xray</a>(不支持 hysteria2),
 把可执行文件放进本工具目录的 bin/ 文件夹即可,或在上面填路径。</p>
@@ -1063,8 +1283,9 @@ async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){
   const d=await api('/api/profiles');profiles=d.profiles;
-  $('browserInfo').textContent=d.browser_path?('浏览器:'+d.browser_path)
-    :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在浏览器设置里手填路径');
+  $('browserInfo').textContent=d.browser_path?('浏览器:'+(d.browser_label?d.browser_label+' · ':'')+d.browser_path)
+    :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在设置里点「选择…」选浏览器');
+  $('browserLabelInfo').textContent=d.browser_label?('当前使用:'+d.browser_label):'';
   $('detectedInfo').textContent=d.detected.length?('自动探测到:'+d.detected.map(x=>x.name).join('、')):'没探测到浏览器,请手填路径';
   $('s_browser_path').value=d.browser_path||'';
   $('s_core_path').value=d.core_path||'';
@@ -1117,6 +1338,26 @@ async function del(id){const p=profiles.find(x=>x.id===id);
   const wipe=confirm('连这个环境的登录数据(Cookie 等)一起删除吗?\n确定=一起删(不可恢复),取消=保留数据');
   await api(`/api/profiles/${id}?wipe=${wipe?1:0}`,{method:'DELETE'});toast('已删除');load()}
 function openSettings(){dlgSettings.showModal()}
+async function pickBrowser(){
+  const btn=$('btnPickBrowser');btn.disabled=true;btn.textContent='选择中…';
+  try{const d=await api('/api/settings/pick-browser',{method:'POST'});
+    if(!d.cancelled){$('s_browser_path').value=d.browser_path;
+      $('browserLabelInfo').textContent='当前使用:'+d.browser_label;
+      toast('已选好:'+d.browser_label);load()}
+  }catch(e){toast(e.message)}
+  btn.disabled=false;btn.textContent='选择…'}
+async function downloadCore(){
+  const btn=$('btnCoreDl'),info=$('coreDlInfo');btn.disabled=true;
+  try{await api('/api/core/download',{method:'POST'});
+    for(;;){await new Promise(r=>setTimeout(r,800));
+      const d=await api('/api/core/download');
+      info.textContent=d.state==='downloading'
+        ?('下载中…'+(d.percent?d.percent+'%':'')):d.message;
+      if(d.state==='done'){toast('核心已就绪');load();break}
+      if(d.state==='error'){toast(d.message);break}}
+  }catch(e){info.textContent=e.message}
+  btn.disabled=false}
+
 async function saveSettings(e){e.preventDefault();
   await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({browser_path:$('s_browser_path').value.trim(),

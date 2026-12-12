@@ -73,6 +73,12 @@ def unit_tests():
             raise AssertionError(f"坏链接没报错:{bad}")
         except ValueError:
             pass
+    # 浏览器识别 + 快捷方式解析(非 .lnk 原样返回)
+    assert app.browser_label(r"C:\Program Files\Google\Chrome\Application\chrome.exe") == "Google Chrome"
+    assert app.browser_label(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe") == "Microsoft Edge"
+    assert app.browser_label("/usr/bin/chromium") == "Chromium"
+    assert app.browser_label("") == ""
+    assert app.resolve_shortcut(r"C:\x\chrome.exe") == r"C:\x\chrome.exe"
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -197,6 +203,18 @@ def main():
         assert raw({}) == 403, "无令牌应 403"
         assert raw({"X-XPB-Token": TOKEN, "Origin": "https://evil.example"}) == 403, "坏 Origin 应 403"
         assert raw({"X-XPB-Token": TOKEN, "Host": "evil.example"}) == 403, "坏 Host 应 403"
+        # 文件选择器接口同样要令牌(无令牌不该弹对话框)
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/settings/pick-browser",
+                                     method="POST", data=b"{}",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("选择器接口无令牌应 403")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+        # 保存浏览器路径后列表回显种类
+        call("POST", "/api/settings", {"browser_path": r"C:\Program Files\Google\Chrome\Application\chrome.exe"})
+        assert call("GET", "/api/profiles")["browser_label"] == "Google Chrome"
         print("自检全部通过 ✔")
     finally:
         server.terminate()

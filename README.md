@@ -39,7 +39,7 @@
     已打开的页面刷新后生效;新标签页直接生效)
 - **批量导入节点**:一行一个分享链接,链接备注名自动当环境名
 - 自动探测 Chrome / Edge / Brave 路径(常见安装位置 + Windows 注册表),
-  探测不到可在「设置」里手填
+  探测不到可在「设置」里点「选择…」选 exe 或桌面快捷方式(自动解析真实路径),不用手填粘贴
 - 删除环境时可选连登录数据一起删
 
 ## 节点链接(v0.2.0 新增)
@@ -48,14 +48,17 @@
 分享链接(含 Reality、WS/gRPC/HTTPUpgrade 传输、hy2 的 salamander
 混淆与端口跳跃)。Chrome 只认 HTTP/SOCKS5,所以需要一个转换核心:
 
-1. 下载核心(本工具不打包核心二进制):
-   - [sing-box](https://github.com/SagerNet/sing-box/releases)——
-     **推荐,四种协议全支持**(含 hysteria2)
-   - [xray](https://github.com/XTLS/Xray-core/releases)——
-     支持 vless / trojan / ss,**不支持 hysteria2**
-2. 把可执行文件放进本工具目录的 `bin/` 文件夹(或工具目录本身),
-   或在「设置」里填核心路径。工具会自动探测 `bin/`、工具目录、
-   `data/bin/` 和系统 PATH,优先 sing-box。
+1. 拿核心(本工具不打包核心二进制),二选一:
+   - **一键下载(推荐)**:打开「设置」,点「一键下载 sing-box 核心」。
+     从 sing-box 官方 GitHub 下载固定版本,校验 SHA256 通过才解压到
+     `bin/`;直连不通会自动试本机 2080 / 7890 代理端口。
+   - 手动下载:[sing-box](https://github.com/SagerNet/sing-box/releases)
+     (四种协议全支持,含 hysteria2)或
+     [xray](https://github.com/XTLS/Xray-core/releases)
+     (支持 vless / trojan / ss,不支持 hysteria2),把可执行文件放进
+     本工具目录的 `bin/` 文件夹,或在「设置」里填核心路径。
+   工具会自动探测 `bin/`、工具目录、`data/bin/` 和系统 PATH,
+   优先 sing-box。
 3. 新建环境时出口方式选「节点链接」粘贴链接,或用「批量导入节点」
    一次导入多个。启动环境即自动起核心(本地入站只听 127.0.0.1,
    端口动态分配),关环境核心自动退出。
