@@ -134,6 +134,9 @@ def unit_tests():
         assert _res3["ok"] is False and app._ruleset_last["ok"] is False
         assert app._ruleset_updating is False, "更新标志应复位"
         assert "dlgSettings').open" in app.INDEX_HTML, "轮询不该覆盖设置表单"
+        assert "s_first_open_ip_check" in app.INDEX_HTML
+        assert "s_ip_check_url" in app.INDEX_HTML
+        assert "s_ip_check_url2" in app.INDEX_HTML
         assert "ruleset_last" in app.INDEX_HTML
     finally:
         app.DATA_DIR = _old_data
@@ -162,6 +165,86 @@ def unit_tests():
     _fp2 = app.sanitize_profile({"fingerprint_enabled": False}, existing=_fp)
     assert _fp2["fingerprint_enabled"] is False
     assert _fp2["fingerprint_seed"] == _fp["fingerprint_seed"], "种子应保持不变"
+    # ---- v0.6.8 首开 IP 检测:新环境首开只开检测页,不开起始网址
+    assert app.ip_check_settings({}) == (
+        True, ["https://ip.sb", "https://ipinfo.io"])
+    assert app.ip_check_settings(
+        {"first_open_ip_check": False, "ip_check_url": "ip.example.com",
+         "ip_check_url2": ""}
+    ) == (False, ["https://ip.example.com"])
+    assert app.ip_check_settings(
+        {"ip_check_url": "", "ip_check_url2": ""})[1] == ["https://ip.sb"]
+    assert app.sanitize_ip_check_url("") == "https://ip.sb"
+    assert app.sanitize_ip_check_url("example.com/ip") == "https://example.com/ip"
+    try:
+        app.sanitize_ip_check_url("javascript:alert(1)")
+        raise AssertionError("坏检测页地址应被拒绝")
+    except ValueError:
+        pass
+    _new = app.sanitize_profile({"name": "首开", "start_url": "hark.com"})
+    assert _new["first_open_done"] is False
+    _edited = app.sanitize_profile({"name": "首开改名"}, existing=_new)
+    assert _edited["first_open_done"] is False, "编辑保存不该重置/消耗首开"
+    _old = app.sanitize_profile(
+        {"name": "老环境改名"},
+        existing={"id": "old1", "name": "老环境", "start_url": "hark.com"})
+    assert _old["first_open_done"] is True, "已有环境升级不受影响"
+
+    class _FakeProc:
+        def poll(self): return None
+    _orig_launch = {k: getattr(app, k) for k in
+                    ("resolve_browser", "save_store")}
+    _orig_popen = app.subprocess.Popen
+    _saved = []
+    try:
+        app.resolve_browser = lambda store: "chrome"
+        app.save_store = lambda store: _saved.append(store)
+        app.subprocess.Popen = lambda cmd, **kw: _FakeProc()
+
+        def _launch(store, prof, override=""):
+            cmd = app.launch_profile(store, prof,
+                                     start_url_override=override)
+            entry = app._running.pop(prof["id"], None)
+            if entry and entry.get("stop_event"):
+                entry["stop_event"].set()
+            return cmd
+
+        _store = {"profiles": [_new]}
+        _cmd = _launch(_store, _new)
+        assert "https://ip.sb" in _cmd and "https://ipinfo.io" in _cmd, _cmd
+        assert not any("hark.com" in c for c in _cmd), _cmd
+        assert _new["first_open_done"] is True and _saved, "首开后应落盘标记"
+        _cmd = _launch(_store, _new)  # 第二次正常开起始网址
+        assert "https://hark.com" in _cmd, _cmd
+        # 已有环境(无标记)直接开起始网址
+        _legacy = {"id": "legacy1", "name": "老", "start_url": "hark.com",
+                   "proxy_mode": "none"}
+        assert "https://hark.com" in _launch({"profiles": [_legacy]}, _legacy)
+        # 设置关掉:首开直接开起始网址,且标记照样消耗
+        _off = app.sanitize_profile({"name": "关", "start_url": "hark.com"})
+        _cmd = _launch({"profiles": [_off], "first_open_ip_check": False}, _off)
+        assert "https://hark.com" in _cmd and _off["first_open_done"] is True
+        # 自定义检测页
+        _custom = app.sanitize_profile({"name": "自定义", "start_url": "hark.com"})
+        _cmd = _launch({"profiles": [_custom],
+                        "ip_check_url": "https://example.com/ip",
+                        "ip_check_url2": "https://example.org/ip"}, _custom)
+        assert "https://example.com/ip" in _cmd, _cmd
+        assert "https://example.org/ip" in _cmd, _cmd
+        # 显式打开网站/密码导入页不拦截、不消耗首开标记
+        _exp = app.sanitize_profile({"name": "显式", "start_url": "hark.com"})
+        _cmd = _launch({"profiles": [_exp]}, _exp,
+                       override=app.PASSWORD_IMPORT_URL)
+        assert app.PASSWORD_IMPORT_URL in _cmd
+        assert _exp["first_open_done"] is False
+        # 克隆是新环境,首开先验 IP
+        _clone_store = {"profiles": [_old]}
+        _clone = app.clone_profile(_clone_store, _old)
+        assert _clone["first_open_done"] is False
+    finally:
+        for _k, _v in _orig_launch.items():
+            setattr(app, _k, _v)
+        app.subprocess.Popen = _orig_popen
     # 旧实例探测:本工具页面返回版本号,没服务返回 None
     import threading as _th
     from http.server import BaseHTTPRequestHandler as _H, ThreadingHTTPServer as _S
@@ -1212,14 +1295,23 @@ def main():
                        "--proxy-server=socks5://127.0.0.1:1080",
                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                        "--lang=en-US", "--user-agent=TestUA/1.0",
-                       "https://example.com"]:
+                       "https://ip.sb"]:
             assert needle in args, f"命令缺 {needle}: {args}"
+        # v0.6.8:新环境首开只开两个 IP 检测页,不开起始网址
+        assert "https://ipinfo.io" in args, args
+        assert "https://example.com" not in args, args
         listing = call("GET", "/api/profiles")["profiles"]
         assert listing[0]["running"] is True, "运行状态不对"
 
         call("POST", f"/api/profiles/{p['id']}/stop", {})
         time.sleep(0.5)
         assert call("GET", "/api/profiles")["profiles"][0]["running"] is False
+        # 第二次启动正常开起始网址
+        call("POST", f"/api/profiles/{p['id']}/launch", {})
+        time.sleep(0.5)
+        assert "https://example.com" in (tmp / "args.txt").read_text()
+        call("POST", f"/api/profiles/{p['id']}/stop", {})
+        time.sleep(0.5)
 
         call("PUT", f"/api/profiles/{p['id']}", {"name": "改名了", "color": "#9333ea"})
         renamed = call("GET", "/api/profiles")["profiles"][0]
@@ -1379,6 +1471,27 @@ def main():
         call("PUT", f"/api/profiles/{np['id']}", {"route_mode": ""})
         call("POST", "/api/settings", {"route_mode": "global",
              "custom_direct_domains": "", "custom_proxy_domains": ""})
+        # ---- v0.6.8 首开 IP 检测设置:保存/回读/坏地址拒绝
+        _lst = call("GET", "/api/profiles")
+        assert _lst["first_open_ip_check"] is True, _lst
+        assert _lst["ip_check_url"] == "https://ip.sb", _lst
+        assert _lst["ip_check_url2"] == "https://ipinfo.io", _lst
+        call("POST", "/api/settings", {"first_open_ip_check": False,
+             "ip_check_url": "example.com/ip",
+             "ip_check_url2": "example.org/ip"})
+        _lst = call("GET", "/api/profiles")
+        assert _lst["first_open_ip_check"] is False
+        assert _lst["ip_check_url"] == "https://example.com/ip"
+        assert _lst["ip_check_url2"] == "https://example.org/ip"
+        try:
+            call("POST", "/api/settings",
+                 {"ip_check_url": "javascript:alert(1)"})
+            raise AssertionError("坏检测页地址应被拒绝")
+        except Exception as e:
+            assert "400" in str(e), e
+        call("POST", "/api/settings", {"first_open_ip_check": True,
+             "ip_check_url": "https://ip.sb",
+             "ip_check_url2": "https://ipinfo.io"})
         call("POST", f"/api/profiles/{np['id']}/stop", {})
         time.sleep(0.5)
         # ---- v0.5.2 多网站+账号:保存/卡片数据/点开网站/外部关窗
@@ -1546,10 +1659,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.7"
+        assert call("GET", "/api/health")["version"] == "0.6.8"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.7" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.8" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",

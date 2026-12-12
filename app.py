@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.7"
+VERSION = "0.6.8"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -203,6 +203,49 @@ def route_mode_of(store, profile=None):
         return own
     mode = str((store or {}).get("route_mode", "")).strip().lower()
     return mode if mode in ROUTE_MODES else "global"
+
+
+# ---------------------------------------------------------------- 首开 IP 检测(v0.6.8)
+# 新建环境第一次正常启动只打开 IP 检测页核对出口,不打开起始网址/
+# 网站账号页(如 Hark)——先确认出口 IP 对了再手动开要用的网页。
+# 设置里可开关(默认开)、可改检测页地址;已有环境(无标记)不受影响。
+DEFAULT_IP_CHECK_URL = "https://ip.sb"
+DEFAULT_IP_CHECK_URL2 = "https://ipinfo.io"
+
+
+def ip_check_settings(store):
+    """(是否开启, [检测页地址1, 地址2])。旧配置无字段默认开、
+    默认 ip.sb + ipinfo.io 两个标签页;某个地址存空串则只开另一个,
+    两个都空回落默认第一个。"""
+    store = store or {}
+    enabled = store.get("first_open_ip_check", True)
+    urls = []
+    for key, default in (("ip_check_url", DEFAULT_IP_CHECK_URL),
+                         ("ip_check_url2", DEFAULT_IP_CHECK_URL2)):
+        if key not in store:
+            urls.append(default)
+            continue
+        url = str(store.get(key, "") or "").strip()
+        if url and "://" not in url:
+            url = "https://" + url
+        if url:
+            urls.append(url)
+    return bool(enabled), urls or [DEFAULT_IP_CHECK_URL]
+
+
+def sanitize_ip_check_url(raw, allow_empty=False):
+    url = str(raw or "").strip()
+    if not url:
+        return "" if allow_empty else DEFAULT_IP_CHECK_URL
+    if "://" not in url:
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
+            raise ValueError("IP 检测页地址不对,请填如 https://ip.sb")
+        url = "https://" + url
+    host = urlparse(url).hostname or ""
+    if (not re.match(r"^https?://", url) or len(url) > 500
+            or not ("." in host or host == "localhost")):
+        raise ValueError("IP 检测页地址不对,请填如 https://ip.sb")
+    return url
 
 
 def _ruleset_file(name):
@@ -552,6 +595,9 @@ def load_store():
             pass
     return {"browser_path": "", "core_path": "", "route_mode": "global",
             "custom_direct_domains": [], "custom_proxy_domains": [],
+            "first_open_ip_check": True,
+            "ip_check_url": DEFAULT_IP_CHECK_URL,
+            "ip_check_url2": DEFAULT_IP_CHECK_URL2,
             "profiles": []}
 
 
@@ -761,6 +807,14 @@ def sanitize_profile(raw, existing=None):
     if "id" not in p:
         p["id"] = uuid.uuid4().hex[:12]
         p["created_at"] = int(time.time())
+    # 首开 IP 检测(v0.6.8):新建环境未首开;已有环境无标记按已首开,
+    # 升级不受影响。标记只由启动流程改,编辑保存不重置。
+    if existing is None:
+        p["first_open_done"] = False
+    elif "first_open_done" not in p:
+        p["first_open_done"] = True
+    else:
+        p["first_open_done"] = bool(p["first_open_done"])
     return p
 
 
@@ -1952,11 +2006,13 @@ def build_command(browser_path, profile, debug_port, effective_proxy=None):
         cmd.append(f"--lang={profile['lang']}")
     if profile.get("user_agent"):
         cmd.append(f"--user-agent={profile['user_agent']}")
-    url = profile.get("start_url", "")
-    if url:
-        if "://" not in url:
-            url = "https://" + url
-        cmd.append(url)
+    urls = profile.get("start_urls") or [profile.get("start_url", "")]
+    for url in urls:
+        url = str(url or "").strip()
+        if url:
+            if "://" not in url and not url.startswith("chrome://"):
+                url = "https://" + url
+            cmd.append(url)
     return cmd
 
 
@@ -2070,8 +2126,19 @@ def launch_profile(store, profile, start_url_override=""):
         effective_proxy = f"socks5://127.0.0.1:{relay.port}"
     debug_port = alloc_debug_port()
     launch_view = dict(profile)
+    # 首开 IP 检测(v0.6.8):新建环境第一次正常启动只开检测页,
+    # 不开起始网址/网站页;显式打开某网站/密码导入页(override)
+    # 是用户主动操作,不拦截也不消耗首开标记,下次正常启动仍先验 IP。
+    first_open = (not start_url_override
+                  and not profile.get("first_open_done", True))
     if start_url_override:
         launch_view["start_url"] = start_url_override
+    elif first_open:
+        enabled, check_urls = ip_check_settings(store)
+        if enabled:
+            # 两个检测页两个标签页都打开,不打开起始网址
+            launch_view["start_url"] = check_urls[0]
+            launch_view["start_urls"] = check_urls
     cmd = build_command(browser, launch_view, debug_port, effective_proxy)
     kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform.startswith("win"):
@@ -2087,6 +2154,17 @@ def launch_profile(store, profile, start_url_override=""):
                  auto_paused=False, started_at=time.time(),
                  cdp_checked_at=0, cdp_no_page=0)
     _running[profile["id"]] = entry
+    if first_open:
+        # 启动成功才算首开完成并落盘;保存失败不拦使用,下次再验一次
+        profile["first_open_done"] = True
+        for _p in store.get("profiles", []):
+            if _p.get("id") == profile.get("id"):
+                _p["first_open_done"] = True
+        try:
+            with _lock:
+                save_store(store)
+        except Exception:
+            pass
     threading.Thread(target=watch_process,
                      args=(profile["id"], stop_event), daemon=True).start()
     if mode == "node" and profile.get("auto_switch"):
@@ -3383,6 +3461,7 @@ def clone_profile(store, profile, copy_data=False):
     if new.get("active_node_id") in id_map:
         new["active_node_id"] = id_map[new["active_node_id"]]
     new["hotkey"] = ""  # 快捷键唯一,不随复制带走
+    new["first_open_done"] = False  # 副本是新环境,首开先验出口 IP
     new["fingerprint_seed"] = uuid.uuid4().hex  # 副本是另一个环境,指纹要不同
     new["traffic_total_up"] = 0
     new["traffic_total_down"] = 0
@@ -4936,6 +5015,12 @@ class Handler(BaseHTTPRequestHandler):
                              "core": {"found": bool(core_path), "type": core_type,
                                       "path": core_path},
                              "route_mode": route_mode_of(store),
+                             "first_open_ip_check":
+                                 ip_check_settings(store)[0],
+                             "ip_check_url": store.get(
+                                 "ip_check_url", DEFAULT_IP_CHECK_URL),
+                             "ip_check_url2": store.get(
+                                 "ip_check_url2", DEFAULT_IP_CHECK_URL2),
                              "custom_direct_domains":
                                  store.get("custom_direct_domains") or [],
                              "custom_proxy_domains":
@@ -5185,6 +5270,15 @@ class Handler(BaseHTTPRequestHandler):
                         route_changed = route_changed or \
                             vals != (store.get("custom_proxy_domains") or [])
                         store["custom_proxy_domains"] = vals
+                    if "first_open_ip_check" in body:
+                        store["first_open_ip_check"] = bool(
+                            body.get("first_open_ip_check"))
+                    if "ip_check_url" in body:
+                        store["ip_check_url"] = sanitize_ip_check_url(
+                            body.get("ip_check_url"), allow_empty=True)
+                    if "ip_check_url2" in body:
+                        store["ip_check_url2"] = sanitize_ip_check_url(
+                            body.get("ip_check_url2"), allow_empty=True)
                     save_store(store)
                 restarted = {"restarted": 0, "errors": []}
                 if route_changed:
@@ -5578,6 +5672,13 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <textarea id="s_custom_direct" placeholder="如:example.cn&#10;mycompany.com"></textarea>
 <label>自定义走节点域名(一行一个,优先级最高)</label>
 <textarea id="s_custom_proxy" placeholder="如:google.com&#10;youtube.com"></textarea>
+<div class="sect">新环境首开</div>
+<label class="checkrow"><input type="checkbox" id="s_first_open_ip_check" checked>新环境第一次打开只开 IP 检测页(先核对出口 IP,不打开起始网址/Hark 等要用的网页;第二次起正常)</label>
+<label>IP 检测页地址 1</label>
+<input id="s_ip_check_url" placeholder="https://ip.sb">
+<label>IP 检测页地址 2</label>
+<input id="s_ip_check_url2" placeholder="https://ipinfo.io">
+<p class="hint">首开两个检测页两个标签页都打开,互相印证出口 IP;某个地址留空则只开另一个。新建/克隆/批量导入的环境首次正常启动生效;已有环境不受影响。手动点开某个网站、密码导入页不拦截。</p>
 <div class="sect">快捷方式</div>
 <button type="button" class="btn-ghost" onclick="installShortcut()">加到开始菜单和桌面</button>
 <p class="hint">点一下把「小葭多账号隔离浏览器」加到开始菜单和桌面,以后不用打开文件夹点 start。也可以双击包里的 install_shortcut.bat。</p>
@@ -5686,6 +5787,9 @@ async function load(){
     document.querySelectorAll('input[name=s_route_mode]').forEach(r=>r.checked=r.value===rm);
     $('s_custom_direct').value=(d.custom_direct_domains||[]).join('\n');
     $('s_custom_proxy').value=(d.custom_proxy_domains||[]).join('\n');
+    $('s_first_open_ip_check').checked=d.first_open_ip_check!==false;
+    $('s_ip_check_url').value=d.ip_check_url??'https://ip.sb';
+    $('s_ip_check_url2').value=d.ip_check_url2??'https://ipinfo.io';
   }
   $('rulesetInfo').textContent='规则集:'+(d.rulesets||[]).map(r=>r.name
     +(r.available?` ✔(${r.source==='cache'?'已更新':'包内离线版'}`
@@ -6253,7 +6357,10 @@ async function saveSettings(e){e.preventDefault();
                          route_mode:document.querySelector(
                            'input[name=s_route_mode]:checked').value,
                          custom_direct_domains:$('s_custom_direct').value,
-                         custom_proxy_domains:$('s_custom_proxy').value})});
+                         custom_proxy_domains:$('s_custom_proxy').value,
+                         first_open_ip_check:$('s_first_open_ip_check').checked,
+                         ip_check_url:$('s_ip_check_url').value.trim(),
+                         ip_check_url2:$('s_ip_check_url2').value.trim()})});
   dlgSettings.close();
   toast('已保存'+(d.restarted?`,${d.restarted} 个运行中环境已切换分流`:'')
     +(d.errors&&d.errors.length?'，有环境切换失败:'+d.errors.join(';'):''));
