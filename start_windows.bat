@@ -18,6 +18,8 @@ pause
 exit /b 1
 :run
 echo Starting... the management page will open in your browser.
-echo Close this window to quit the manager.
-%PYCMD% app.py
+echo To quit completely, click Exit in the page toolbar,
+echo or double-click stop_windows.bat. Closing this window
+echo or the page alone does NOT stop the background process.
+%PYCMD% "%~dp0app.py"
 pause

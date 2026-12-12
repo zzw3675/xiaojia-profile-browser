@@ -73,6 +73,21 @@ def unit_tests():
             raise AssertionError(f"坏链接没报错:{bad}")
         except ValueError:
             pass
+    # 旧实例探测:本工具页面返回版本号,没服务返回 None
+    import threading as _th
+    from http.server import BaseHTTPRequestHandler as _H, ThreadingHTTPServer as _S
+    class _Fake(_H):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            body = "<title>小葭多账号隔离浏览器 v0.5.0</title>".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    _srv = _S(("127.0.0.1", 0), _Fake)
+    _th.Thread(target=_srv.serve_forever, daemon=True).start()
+    assert app.probe_existing_instance(_srv.server_address[1]) == "0.5.0"
+    _srv.shutdown()
+    assert app.probe_existing_instance(1) is None
     # 浏览器识别 + 快捷方式解析(非 .lnk 原样返回)
     assert app.browser_label(r"C:\Program Files\Google\Chrome\Application\chrome.exe") == "Google Chrome"
     assert app.browser_label(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe") == "Microsoft Edge"
@@ -792,9 +807,27 @@ def main():
         assert foc["ok"] and foc["focused"] is False, foc
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
+        # ---- v0.5.1:版本号显示 + 彻底退出
+        assert call("GET", "/api/health")["version"] == "0.5.1"
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
+            index = r.read().decode("utf-8")
+        assert "v0.5.1" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "__XPB_VERSION__" not in index
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
+                                     method="POST", data=b"{}",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("退出接口无令牌应 403")
+        except _uerr2.HTTPError as e:
+            assert e.code == 403
+        assert call("POST", "/api/shutdown", {})["ok"]
+        server.wait(timeout=10)
+        assert server.poll() is not None, "退出后后端进程还在"
         print("自检全部通过 ✔")
     finally:
-        server.terminate()
+        if server.poll() is None:
+            server.terminate()
 
 
 if __name__ == "__main__":

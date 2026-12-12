@@ -48,7 +48,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -61,6 +61,8 @@ CORES_DIR = DATA_DIR / "cores"  # 节点核心的临时配置(含密钥,600,停�
 API_TOKEN = os.environ.get("XPB_TOKEN") or secrets.token_urlsafe(32)
 
 _lock = threading.Lock()
+_server = None  # main() 里赋值,供「退出」接口关后端
+_shutdown_started = False
 # profile_id -> {"proc", "debug_port", "core_proc", "core_port", "core_config",
 #                "core_log", "stop_event"}
 _running = {}
@@ -1794,6 +1796,53 @@ def stop_profile(profile_id):
     return True
 
 
+def shutdown_all(exit_process=True):
+    """彻底退出:关所有环境窗口+核心+中继,再关后端本身。
+    关管理页/黑窗口不算退出(后台进程还占文件,覆盖不了新版),
+    必须走这里或 stop_windows.bat。exit_process 时 os._exit 兜底,
+    确保热键/订阅等后台线程不留残。"""
+    global _shutdown_started
+    if _shutdown_started:
+        return
+    _shutdown_started = True
+    for pid in list(_running):
+        try:
+            stop_profile(pid)
+        except Exception:
+            pass
+    if _server is not None:
+        try:
+            _server.shutdown()
+        except Exception:
+            pass
+    print("已彻底退出(环境窗口、节点核心与后端已全部关闭)")
+    if exit_process:
+        os._exit(0)
+
+
+def probe_existing_instance(port=None):
+    """探测端口上是不是已在跑的本工具旧实例。是则返回其版本号
+    (探不到版本返回空串),不是返回 None。防双开:新版启动时旧版还
+    占着端口,浏览器打开的还是旧界面,用户以为没更新。"""
+    port = PORT if port is None else port
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5) as sock:
+            sock.sendall(f"GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+            chunks = []
+            while sum(len(c) for c in chunks) < 262144:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+            body = b"".join(chunks).decode("utf-8", "ignore")
+    except OSError:
+        return None
+    if APP_NAME not in body:
+        return None
+    m = re.search(r"v(\d+\.\d+\.\d+)", body)
+    return m.group(1) if m else ""
+
+
 # ---------------------------------------------------------------- 复制/分组/备份
 _CACHE_DIRS = {"Cache", "Code Cache", "GPUCache", "DawnCache", "ShaderCache",
                "GrShaderCache", "blob_storage", "Service Worker"}
@@ -2816,7 +2865,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard(api=path.startswith("/api/")):
             return
         if path == "/" or path == "/index.html":
-            body = INDEX_HTML.replace("__XPB_TOKEN__", API_TOKEN).encode("utf-8")
+            body = (INDEX_HTML.replace("__XPB_TOKEN__", API_TOKEN)
+                    .replace("__XPB_VERSION__", VERSION).encode("utf-8"))
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2899,6 +2949,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/backup/import":
             return self._import_backup()
+        if path == "/api/shutdown":
+            # 先回话再关:关所有环境+核心+后端,进程退出不占文件
+            self._send_json({"ok": True, "message": "正在彻底退出"})
+            threading.Timer(0.3, shutdown_all).start()
+            return
         body = self._read_json()
         try:
             if path == "/api/profiles":
@@ -3078,7 +3133,7 @@ class Handler(BaseHTTPRequestHandler):
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>小葭多账号隔离浏览器</title>
+<title>小葭多账号隔离浏览器 v__XPB_VERSION__</title>
 <style>
 :root{--blue:#2563eb;--deep:#1d4ed8;--purple:#6c5ce7;--ink:#14142b;--muted:#6b7280;--line:#e5e7eb}
 *{box-sizing:border-box;margin:0}body{font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;color:var(--ink);background:#f5f7ff;min-height:100vh}
@@ -3095,6 +3150,8 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .btn:hover{transform:translateY(-1px);box-shadow:0 10px 22px rgba(37,99,235,.4)}
 .btn-ghost{background:#fff;border:1px solid var(--line);color:var(--ink)}
 .btn-ghost:hover{border-color:var(--blue);color:var(--blue)}
+.btn-exit{background:#fff;border:1px solid #fecaca;color:#dc2626;font-weight:600}
+.btn-exit:hover{background:#fef2f2;border-color:#dc2626}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px;margin-top:20px}
 .card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:22px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative;overflow:hidden}
 .card::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:var(--c,var(--blue))}
@@ -3139,7 +3196,7 @@ dialog::backdrop{background:rgba(20,20,43,.45)}
 #toast.show{transform:translateX(-50%)}
 footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;line-height:2}
 </style></head><body>
-<header class="hero"><div><h1>小葭多账号隔离浏览器</h1>
+<header class="hero"><div><h1>小葭多账号隔离浏览器 <span style="font-size:16px;opacity:.85">v__XPB_VERSION__</span></h1>
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 不存密码 · 不联网上报</p></div></header>
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
@@ -3150,11 +3207,12 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn-ghost" onclick="exportBackup()">导出备份</button>
 <button class="btn-ghost" onclick="document.getElementById('importFile').click()">导入备份</button>
 <input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
-<button class="btn" onclick="openForm()">＋ 新建环境</button></div>
+<button class="btn" onclick="openForm()">＋ 新建环境</button>
+<button class="btn-exit" onclick="shutdownApp()">退出</button></div>
 <div id="groups"></div>
 <div class="empty" id="empty" style="display:none">还没有环境,点「新建环境」创建第一个吧</div>
 </main>
-<footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报</footer>
+<footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报<br>小葭多账号隔离浏览器 v__XPB_VERSION__ · 升级覆盖前先点工具栏「退出」(或双击 stop_windows.bat),关页面不算退出</footer>
 
 <dialog id="dlg"><form class="form" method="dialog" onsubmit="return saveProfile(event)">
 <h2 id="formTitle">新建环境</h2><p class="hint">名称必填,其余按需填</p>
@@ -3479,6 +3537,10 @@ async function copyAccount(id){const p=profiles.find(x=>x.id===id);if(!p||!p.acc
   catch(e){const t=document.createElement('textarea');t.value=p.account;
     document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();
     toast('账号已复制')}}
+async function shutdownApp(){
+  if(!confirm('彻底退出?所有环境窗口、节点核心和管理器都会关闭。\n(升级覆盖新版前请先退出,关页面不算退出)'))return;
+  try{await api('/api/shutdown',{method:'POST'})}catch(e){}
+  document.body.innerHTML='<div style="max-width:560px;margin:18vh auto;padding:40px 32px;background:#fff;border:1px solid #e5e7eb;border-radius:20px;text-align:center;font-family:Microsoft YaHei,PingFang SC,system-ui,sans-serif"><h1 style="font-size:24px;margin-bottom:14px">已彻底退出</h1><p style="color:#6b7280;line-height:1.9">环境窗口、节点核心和管理器都已关闭,不再占文件。<br>现在可以覆盖升级新版;重新使用双击 start_windows.bat。</p></div>'}
 async function tileWindows(btn){btn.disabled=true;
   try{const d=await api('/api/windows/tile',{method:'POST'});toast(d.message)}
   catch(e){toast(e.message)}btn.disabled=false}
@@ -3502,23 +3564,36 @@ load();setInterval(load,5000);
 
 
 def main():
+    global _server
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     PROFILES_ROOT.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    existing = probe_existing_instance()
+    if existing is not None:
+        url = f"http://{HOST}:{PORT}/"
+        print(f"检测到旧实例已在运行(版本 v{existing or '未知'}),不重复启动。")
+        print("想升级新版:先在旧界面点工具栏「退出」,或双击 stop_windows.bat,")
+        print("等它彻底退出后再双击 start_windows.bat。")
+        if os.environ.get("XPB_NO_BROWSER") != "1":
+            webbrowser.open(url)
+        return
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError as e:
+        print(f"端口 {PORT} 被占用,启动不了:{e}")
+        print("若是本工具旧实例没退干净,双击 stop_windows.bat 彻底关闭后再启动。")
+        return
+    _server = server
     threading.Thread(target=watch_subscription_refresh, daemon=True).start()
     threading.Thread(target=watch_global_hotkeys, daemon=True).start()
     url = f"http://{HOST}:{PORT}/"
     print(f"{APP_NAME} v{VERSION} 已启动:{url}")
-    print("按 Ctrl+C 退出。数据目录:", DATA_DIR)
+    print("退出请点管理页工具栏「退出」(或双击 stop_windows.bat),只关页面/黑窗口后台还在。数据目录:", DATA_DIR)
     if os.environ.get("XPB_NO_BROWSER") != "1":
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        # 收掉所有环境与节点核心,别留孤儿进程
-        for pid in list(_running):
-            stop_profile(pid)
-        print("\n已退出(环境窗口与节点核心已一并关闭)")
+        shutdown_all(exit_process=False)
 
 
 if __name__ == "__main__":
