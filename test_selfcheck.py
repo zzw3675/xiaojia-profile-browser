@@ -456,10 +456,94 @@ def unit_tests():
     assert due_p["subscription_last_result"]["ok"] is False
     assert "拉取失败X" in due_p["subscription_last_result"]["message"]
     assert "SECRET" not in due_p["subscription_last_result"]["message"]
+    # ---- v0.5.2:测速总超时——对方慢滴数据也不能拖过上限
+    import socket as _s2, threading as _t2
+    trickle = _s2.socket(); trickle.bind(("127.0.0.1", 0)); trickle.listen(1)
+    def _trickle():
+        try:
+            c, _ = trickle.accept()
+            c.recv(3); c.sendall(b"\x05\x00")
+            req = c.recv(64)
+            c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+            c.recv(4096)
+            c.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 9999\r\n\r\n")
+            for _ in range(30):
+                time.sleep(0.4); c.sendall(b"x")  # 慢滴,旧版每次 recv 单独计时会一直拖
+        except OSError:
+            pass
+    _t2.Thread(target=_trickle, daemon=True).start()
+    t0 = time.time()
+    try:
+        app._socks5_http(trickle.getsockname()[1], "example.com",
+                         "/generate_204", timeout=2)
+        raise AssertionError("慢滴响应应总超时")
+    except TimeoutError:
+        pass
+    assert time.time() - t0 < 4, "测速总超时没封顶"
+    trickle.close()
+    # 不通的节点(假 SOCKS 端口没人听)快速报错不卡
+    t0 = time.time()
+    try:
+        app._socks5_http(1, "example.com", "/generate_204", timeout=3)
+        raise AssertionError("连不上应报错")
+    except (ConnectionError, OSError):
+        pass
+    assert time.time() - t0 < 4
+    # ---- v0.5.2:多网站+账号迁移与保存
+    legacy = {"start_url": "hark.com", "account": "a@example.com"}
+    assert app.migrate_profile_sites(legacy) is True
+    assert legacy["sites"][0]["url"] == "hark.com"
+    assert legacy["sites"][0]["account"] == "a@example.com"
+    multi = app.sanitize_profile({"name": "多站", "sites": [
+        {"url": "hark.com", "account": "a@example.com"},
+        {"url": "github.com", "account": "b@example.com"},
+        {"url": "", "account": "空行丢弃"}]})
+    assert [s["url"] for s in multi["sites"]] == ["hark.com", "github.com"]
+    assert multi["start_url"] == "hark.com" and multi["account"] == "a@example.com"
+    cleared = app.sanitize_profile({"name": "多站", "sites": []},
+                                   existing=dict(multi))
+    assert cleared["sites"] == [] and cleared["start_url"] == ""
+    pub = app.public_profile(dict(multi))
+    assert pub["sites"][1]["account"] == "b@example.com"
+    # ---- v0.5.2:手动关窗状态检测——进程被外部杀掉
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+    fake_core = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+    app._running["deadtest"] = {
+        "proc": sleeper, "debug_port": 1, "started_at": time.time() - 60,
+        "core_proc": fake_core, "core_config": None, "core_log": None,
+        "stop_event": __import__("threading").Event()}
+    sleeper.kill(); sleeper.wait()
+    assert app.is_running("deadtest") is False, "进程死了状态应变未运行"
+    assert "deadtest" not in app._running
+    assert fake_core.poll() is not None, "核心应跟着收掉"
+    # 窗口关了只剩后台进程:CDP 无页面连续两次判定已关
+    from http.server import BaseHTTPRequestHandler as _BH, HTTPServer as _HS
+    class _NoPage(_BH):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            body = b"[]"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    cdp_srv = _HS(("127.0.0.1", 0), _NoPage)
+    _t2.Thread(target=cdp_srv.serve_forever, daemon=True).start()
+    bg = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+    app._running["bgtest"] = {
+        "proc": bg, "debug_port": cdp_srv.server_address[1],
+        "started_at": time.time() - 60, "cdp_checked_at": 0,
+        "core_proc": None, "core_config": None, "core_log": None,
+        "stop_event": __import__("threading").Event()}
+    assert app.is_running("bgtest") is True   # 第一次无页面先观察
+    app._running["bgtest"]["cdp_checked_at"] = 0
+    assert app.is_running("bgtest") is False  # 第二次判定关窗
+    assert bg.poll() is not None, "后台残留进程应被收掉"
+    cdp_srv.shutdown()
     # 前端含搜索/平铺/复制账号/快捷键
     for needle in ("searchBox", "renderProfiles", "tileWindows",
-                   "copyAccount", "Ctrl+Alt", "f_account", "f_hotkey",
-                   "f_subscription_auto_hours", "不存密码"):
+                   "copyAccount", "Ctrl+Alt", "siteRows", "f_hotkey",
+                   "f_subscription_auto_hours", "不存密码",
+                   "更多", "复制环境", "删除环境", "未填账号",
+                   "testingIds", "openSite", "siterow"):
         assert needle in app.INDEX_HTML, needle
     print("节点解析/配置生成单元测试通过 ✔")
 
@@ -486,6 +570,13 @@ def main():
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers(); self.wfile.write(body)
+            elif self.path.startswith("/json"):
+                body = json.dumps({"status": "success", "country": "美国",
+                                   "regionName": "纽约州", "city": "纽约",
+                                   "query": "1.2.3.4"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
             elif self.path.startswith("/generate_204"):
                 self.send_response(204); self.end_headers()
             else:
@@ -498,6 +589,7 @@ def main():
     target_host = f"127.0.0.1:{target_srv.server_address[1]}"
     env = dict(os.environ, XPB_PORT=PORT, XPB_TOKEN=TOKEN, XPB_DATA_DIR=str(tmp / "data"),
                XPB_NO_BROWSER="1", XPB_TEST_204_HOST=target_host,
+               XPB_TEST_GEO_HOST=target_host,
                XPB_TEST_IP_HOST=target_host)
     server = subprocess.Popen([sys.executable, str(HERE / "app.py")], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -664,10 +756,37 @@ def main():
         tr = call("POST", f"/api/profiles/{np['id']}/test-node", {})
         assert tr["result"]["ok"] is True, tr
         assert tr["result"]["exit_ip"] == "1.2.3.4", tr
+        assert "美国" in tr["result"]["location"], tr
+        assert "纽约" in tr["result"]["location"], tr
         assert tr["result"]["latency_ms"] is not None
         assert FAKE_UUID not in json.dumps(tr), "测速结果漏了密钥"
         call("POST", f"/api/profiles/{np['id']}/stop", {})
         time.sleep(0.5)
+        # ---- v0.5.2 多网站+账号:保存/卡片数据/点开网站/外部关窗
+        call("PUT", f"/api/profiles/{np['id']}", {"sites": [
+            {"url": "hark.com", "account": "a@example.com"},
+            {"url": "github.com", "account": "b@example.com"}]})
+        prof = [p for p in call("GET", "/api/profiles")["profiles"]
+                if p["id"] == np["id"]][0]
+        assert [s["account"] for s in prof["sites"]] == \
+            ["a@example.com", "b@example.com"], prof["sites"]
+        gh_id = prof["sites"][1]["id"]
+        opened = call("POST", f"/api/profiles/{np['id']}/open-site",
+                      {"site_id": gh_id})
+        assert opened["launched"] is True, opened
+        time.sleep(0.5)
+        assert "github.com" in (tmp / "args.txt").read_text()
+        assert [p for p in call("GET", "/api/profiles")["profiles"]
+                if p["id"] == np["id"]][0]["running"] is True
+        # 模拟手动关窗:外部杀掉假浏览器进程,状态应变未运行
+        subprocess.run(["pkill", "-f", "fake-browser.sh"], check=False)
+        for _ in range(25):
+            time.sleep(0.2)
+            if not [p for p in call("GET", "/api/profiles")["profiles"]
+                    if p["id"] == np["id"]][0]["running"]:
+                break
+        else:
+            raise AssertionError("外部关窗后卡片状态没变未运行")
         # ---- 订阅:本地假订阅服务器(base64)刷新 + 自动切换字段
         sub_url = f"http://{target_host}/sub?token=SECRETTOKEN"
         subp = call("POST", "/api/profiles", {
@@ -808,10 +927,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.5.1"
+        assert call("GET", "/api/health")["version"] == "0.5.2"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.5.1" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.5.2" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "__XPB_VERSION__" not in index
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
                                      method="POST", data=b"{}",

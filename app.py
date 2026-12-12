@@ -48,7 +48,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -60,7 +60,7 @@ CORES_DIR = DATA_DIR / "cores"  # 节点核心的临时配置(含密钥,600,停�
 # 每次启动随机生成,只注入本机管理页;防任意网页跨站调用本地接口(CSRF/DNS rebinding)
 API_TOKEN = os.environ.get("XPB_TOKEN") or secrets.token_urlsafe(32)
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # is_running 清理时会在持锁路径里再进锁
 _server = None  # main() 里赋值,供「退出」接口关后端
 _shutdown_started = False
 # profile_id -> {"proc", "debug_port", "core_proc", "core_port", "core_config",
@@ -206,6 +206,43 @@ def migrate_profile_nodes(p):
     return changed
 
 
+
+def migrate_profile_sites(p):
+    """多网站+账号(v0.5.2):sites=[{id,url,account}]。旧版单账号
+    备注(account)+起始网址(start_url)迁移成第一个网站;start_url 与
+    account 始终同步为第一个网站,兼容启动/搜索/旧界面。返回是否改动。"""
+    changed = False
+    sites = p.get("sites")
+    if not isinstance(sites, list):
+        sites = []
+        changed = True
+    clean = []
+    for s in sites:
+        if isinstance(s, dict) and str(s.get("url", "")).strip():
+            clean.append({
+                "id": str(s.get("id") or uuid.uuid4().hex[:10]),
+                "url": str(s["url"]).strip()[:300],
+                "account": str(s.get("account", "")).strip()[:120]})
+    if clean != sites:
+        changed = True
+    if not clean:
+        url = str(p.get("start_url", "")).strip()
+        account = str(p.get("account", "")).strip()
+        if url or account:
+            clean = [{"id": uuid.uuid4().hex[:10],
+                      "url": url, "account": account}]
+            changed = True
+    p["sites"] = clean[:20]
+    first = clean[0] if clean else {"url": "", "account": ""}
+    if p.get("start_url") != first["url"]:
+        p["start_url"] = first["url"]
+        changed = True
+    if p.get("account") != first["account"]:
+        p["account"] = first["account"]
+        changed = True
+    return changed
+
+
 def load_store():
     if PROFILES_FILE.exists():
         try:
@@ -213,7 +250,8 @@ def load_store():
             if isinstance(data, dict) and "profiles" in data:
                 migrated = False
                 for p in data.get("profiles", []):
-                    if isinstance(p, dict) and migrate_profile_nodes(p):
+                    if isinstance(p, dict) and (migrate_profile_nodes(p)
+                                                or migrate_profile_sites(p)):
                         migrated = True
                 if migrated:
                     # 迁移前备份一份旧 profiles.json(只备一次,不覆盖)
@@ -271,6 +309,20 @@ def sanitize_profile(raw, existing=None):
     p["group"] = str(raw.get("group", p.get("group", ""))).strip()[:40]
     # 账号备注(v0.5.0):只记账号邮箱/用户名方便找号,明确不存密码
     p["account"] = str(raw.get("account", p.get("account", ""))).strip()[:120]
+    # 多网站+账号(v0.5.2):传 sites 列表整表替换;没传则由旧字段迁移
+    if isinstance(raw.get("sites"), (list, tuple)):
+        p["sites"] = [{"id": str(s.get("id") or uuid.uuid4().hex[:10]),
+                       "url": str(s.get("url", "")).strip()[:300],
+                       "account": str(s.get("account", "")).strip()[:120]}
+                      for s in raw["sites"] if isinstance(s, dict)
+                      and str(s.get("url", "")).strip()][:20]
+        if p["sites"]:
+            p["start_url"] = p["sites"][0]["url"]
+            p["account"] = p["sites"][0]["account"]
+        elif "start_url" not in raw and "account" not in raw:
+            p["start_url"] = ""
+            p["account"] = ""
+    migrate_profile_sites(p)
     # 快捷键(v0.5.0):Ctrl+Alt+数字(1-9),空=不绑;唯一性在保存接口里处理
     if "hotkey" in raw:
         hk = str(raw.get("hotkey", "")).strip()
@@ -386,6 +438,7 @@ def sanitize_profile(raw, existing=None):
 def public_profile(p, running=False):
     """给界面的环境表示:节点链接含密钥,绝不回显,只给协议与名称。"""
     migrate_profile_nodes(p)
+    migrate_profile_sites(p)
     out = {k: v for k, v in p.items()
            if k not in ("node_link", "nodes", "subscription_url")}
     act = active_node(p)
@@ -1276,7 +1329,7 @@ def start_core_download():
     return dict(_core_download)
 
 
-def start_core(store, profile, node, local_port=None, tag=""):
+def start_core(store, profile, node, local_port=None, tag="", wait_timeout=8):
     """起本地核心进程,返回 (proc, 本地端口, 配置文件, 日志句柄)。
     local_port 指定时复用该端口(运行中切换节点时浏览器代理地址不变)。"""
     core_type, core_path = detect_core(store)
@@ -1306,7 +1359,7 @@ def start_core(store, profile, node, local_port=None, tag=""):
         log_fh.close()
         config_file.unlink(missing_ok=True)
         raise RuntimeError(f"核心启动失败:{e}")
-    deadline = time.time() + 8
+    deadline = time.time() + wait_timeout
     while time.time() < deadline:
         if proc.poll() is not None:
             break
@@ -1330,10 +1383,13 @@ def _stop_core(entry):
     if proc and proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait(timeout=3)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
     if entry.get("core_log"):
         try:
             entry["core_log"].close()
@@ -1360,6 +1416,8 @@ def build_command(browser_path, profile, debug_port, effective_proxy=None):
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        # 关窗后别在后台赖着不退,否则卡片状态一直显示运行中
+        "--disable-background-mode",
         f"--remote-debugging-port={debug_port}",
         "--remote-debugging-address=127.0.0.1",
     ]
@@ -1380,14 +1438,14 @@ def build_command(browser_path, profile, debug_port, effective_proxy=None):
     return cmd
 
 
-def is_running(profile_id):
-    entry = _running.get(profile_id)
-    if not entry:
-        return False
-    if entry["proc"].poll() is None:
-        return True
-    # 浏览器自己关了:顺手收掉节点核心与标题监听,别留孤儿进程/线程
+def _cleanup_dead_entry(profile_id, entry, terminate_browser=False):
+    """浏览器已关(进程退出,或窗口关了只剩后台进程):收掉中继/核心/
+    监听线程,流量落盘,卡片状态回到未运行。只清理一次。"""
+    if _running.get(profile_id) is not entry:
+        return
     _running.pop(profile_id, None)
+    if entry.get("stop_event"):
+        entry["stop_event"].set()
     _close_relay(entry)
     try:
         with _lock:
@@ -1398,13 +1456,66 @@ def is_running(profile_id):
                 save_store(_store)
     except Exception:
         pass
-    if entry.get("stop_event"):
-        entry["stop_event"].set()
     _stop_core(entry)
-    return False
+    proc = entry.get("proc")
+    if terminate_browser and proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
-def launch_profile(store, profile):
+def _cdp_page_count(debug_port, timeout=1.5):
+    """CDP /json/list 里 type=page 的目标数;连不上返回 None。"""
+    try:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{debug_port}/json/list",
+                timeout=timeout) as r:
+            targets = json.loads(r.read().decode("utf-8", "replace"))
+        return sum(1 for t in targets if t.get("type") == "page")
+    except Exception:
+        return None
+
+
+def is_running(profile_id):
+    entry = _running.get(profile_id)
+    if not entry:
+        return False
+    if entry["proc"].poll() is not None:
+        _cleanup_dead_entry(profile_id, entry)
+        return False
+    # 进程还活着但窗口可能已被手动关掉(Chrome 后台模式赖着不退):
+    # 启动宽限期后定期查 CDP 页面数,连续两次没页面就判定已关窗。
+    now = time.time()
+    if now - entry.get("started_at", now) > 15 \
+            and now - entry.get("cdp_checked_at", 0) > 3:
+        entry["cdp_checked_at"] = now
+        pages = _cdp_page_count(entry.get("debug_port") or 0)
+        if pages == 0:
+            entry["cdp_no_page"] = entry.get("cdp_no_page", 0) + 1
+            if entry["cdp_no_page"] >= 2:
+                _cleanup_dead_entry(profile_id, entry,
+                                    terminate_browser=True)
+                return False
+        elif pages:
+            entry["cdp_no_page"] = 0
+    return True
+
+
+def watch_process(profile_id, stop_event):
+    """后台盯浏览器进程:手动关窗后及时收核心/中继,不等界面轮询。"""
+    while not stop_event.wait(2):
+        if profile_id not in _running:
+            return
+        if not is_running(profile_id):
+            return
+
+
+def launch_profile(store, profile, start_url_override=""):
     browser = resolve_browser(store)
     if not browser:
         raise RuntimeError("没探测到 Chrome/Edge,请在设置里手动填浏览器路径")
@@ -1436,7 +1547,10 @@ def launch_profile(store, profile):
                      traffic_persisted_down=0)
         effective_proxy = f"socks5://127.0.0.1:{relay.port}"
     debug_port = alloc_debug_port()
-    cmd = build_command(browser, profile, debug_port, effective_proxy)
+    launch_view = dict(profile)
+    if start_url_override:
+        launch_view["start_url"] = start_url_override
+    cmd = build_command(browser, launch_view, debug_port, effective_proxy)
     kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1448,8 +1562,11 @@ def launch_profile(store, profile):
         raise RuntimeError(f"浏览器启动失败:{e}")
     stop_event = threading.Event()
     entry.update(proc=proc, debug_port=debug_port, stop_event=stop_event,
-                 auto_paused=False)
+                 auto_paused=False, started_at=time.time(),
+                 cdp_checked_at=0, cdp_no_page=0)
     _running[profile["id"]] = entry
+    threading.Thread(target=watch_process,
+                     args=(profile["id"], stop_event), daemon=True).start()
     if mode == "node" and profile.get("auto_switch"):
         threading.Thread(target=watch_auto_switch,
                          args=(profile["id"], stop_event), daemon=True).start()
@@ -1464,11 +1581,48 @@ def launch_profile(store, profile):
     return cmd
 
 
+
+def open_site(store, profile, site_id="", url=""):
+    """打开环境里的某个网站:运行中在该窗口新开标签页(CDP /json/new),
+    未运行则启动环境并打开该站。返回 (launched, message)。"""
+    migrate_profile_sites(profile)
+    site = next((s for s in profile.get("sites", [])
+                 if s["id"] == site_id), None)
+    target = (site or {}).get("url") or str(url or "").strip()
+    if not target:
+        raise ValueError("要打开的网站不存在")
+    if "://" not in target:
+        target = "https://" + target
+    if not re.match(r"^https?://", target):
+        raise ValueError("网站地址要以 http:// 或 https:// 开头")
+    if is_running(profile["id"]):
+        entry = _running[profile["id"]]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{entry['debug_port']}/json/new?"
+            + quote(target, safe=""),
+            method="PUT")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read()
+        except Exception as e:
+            raise RuntimeError(f"在窗口里打开网站失败:{e}")
+        return False, "已在环境窗口打开"
+    launch_profile(store, profile, start_url_override=target)
+    return True, "已启动环境并打开网站"
+
+
 # ---------------------------------------------------------------- 节点测速
-# 测速目标:generate_204 测通断/延迟,ipify 查出口 IP。都经该节点核心的
-# 本地 SOCKS5 入站发出,不泄露节点链接。可经环境变量改目标(自检用)。
+# 测速目标:generate_204 测通断/延迟,ip-api 查出口 IP+归属(失败降级
+# ipify 只查 IP)。都经该节点核心的本地 SOCKS5 入站发出,不泄露节点
+# 链接。可经环境变量改目标(自检用)。每一步都有总时长硬超时:
+# 以前是每次 recv 单独计时,对方慢吞吞滴数据就能一直拖,界面卡在
+# 「测速中…」;现在整段请求到点必断。
 TEST_204_HOST = os.environ.get("XPB_TEST_204_HOST", "www.gstatic.com")
 TEST_204_PATH = os.environ.get("XPB_TEST_204_PATH", "/generate_204")
+TEST_GEO_HOST = os.environ.get("XPB_TEST_GEO_HOST", "ip-api.com")
+TEST_GEO_PATH = os.environ.get(
+    "XPB_TEST_GEO_PATH",
+    "/json/?lang=zh-CN&fields=status,country,regionName,city,query")
 TEST_IP_HOST = os.environ.get("XPB_TEST_IP_HOST", "api.ipify.org")
 TEST_IP_PATH = os.environ.get("XPB_TEST_IP_PATH", "/?format=json")
 
@@ -1481,42 +1635,75 @@ def _host_port(spec, default=80):
 
 
 def _socks5_http(socks_port, host_spec, path, timeout=6):
-    """经本地 SOCKS5 发一个 HTTP GET,返回 (状态码, body 文本)。"""
+    """经本地 SOCKS5 发一个 HTTP GET,返回 (状态码, body 文本)。
+    timeout 是整段请求的总时长上限(连接+握手+读响应),到点抛
+    TimeoutError,慢滴数据也拖不住。"""
     host, port = _host_port(host_spec)
-    with socket.create_connection(("127.0.0.1", socks_port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        sock.sendall(b"\x05\x01\x00")
-        resp = sock.recv(2)
-        if resp != b"\x05\x00":
-            raise ConnectionError("SOCKS5 握手失败")
-        host_b = host.encode()
-        try:
-            addr = socket.inet_aton(host)
-            req = b"\x05\x01\x00\x01" + addr
-        except OSError:
-            req = b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b
-        req += struct.pack(">H", port)
-        sock.sendall(req)
-        head = sock.recv(4)
-        if len(head) < 4 or head[1] != 0:
-            raise ConnectionError("经节点连接目标失败")
-        atyp = head[3]
-        if atyp == 1:
-            sock.recv(4)
-        elif atyp == 3:
-            sock.recv(sock.recv(1)[0])
-        elif atyp == 4:
-            sock.recv(16)
-        sock.recv(2)
-        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host_spec}\r\n"
-                      "User-Agent: XiaojiaProfileBrowser\r\n"
-                      "Connection: close\r\n\r\n").encode())
+    deadline = time.monotonic() + timeout
+
+    def arm(sock):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("测速超时")
+        sock.settimeout(left)
+
+    def recv_exact(sock, n):
         data = b""
-        while len(data) < 65536:
-            chunk = sock.recv(4096)
+        while len(data) < n:
+            arm(sock)
+            chunk = sock.recv(n - len(data))
             if not chunk:
-                break
+                raise ConnectionError("连接被对方关闭")
             data += chunk
+        return data
+
+    try:
+        with socket.create_connection(("127.0.0.1", socks_port),
+                                      timeout=max(0.1, timeout)) as sock:
+            arm(sock)
+            sock.sendall(b"\x05\x01\x00")
+            if recv_exact(sock, 2) != b"\x05\x00":
+                raise ConnectionError("SOCKS5 握手失败")
+            host_b = host.encode()
+            try:
+                addr = socket.inet_aton(host)
+                req = b"\x05\x01\x00\x01" + addr
+            except OSError:
+                req = b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b
+            req += struct.pack(">H", port)
+            arm(sock)
+            sock.sendall(req)
+            head = recv_exact(sock, 4)
+            if head[1] != 0:
+                raise ConnectionError("经节点连接目标失败")
+            atyp = head[3]
+            if atyp == 1:
+                recv_exact(sock, 4)
+            elif atyp == 3:
+                recv_exact(sock, recv_exact(sock, 1)[0])
+            elif atyp == 4:
+                recv_exact(sock, 16)
+            recv_exact(sock, 2)
+            arm(sock)
+            sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host_spec}\r\n"
+                          "User-Agent: XiaojiaProfileBrowser\r\n"
+                          "Connection: close\r\n\r\n").encode())
+            data = b""
+            while len(data) < 65536:
+                arm(sock)
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                # 响应头+Content-Length 齐了就别等对方关连接
+                if b"\r\n\r\n" in data:
+                    head_b, body_b = data.split(b"\r\n\r\n", 1)
+                    m = re.search(rb"content-length:\s*(\d+)",
+                                  head_b, re.I)
+                    if m and len(body_b) >= int(m.group(1)):
+                        break
+    except (socket.timeout, TimeoutError):
+        raise TimeoutError("测速超时")
     text = data.decode("utf-8", "replace")
     status = 0
     m = re.match(r"HTTP/[\d.]+ (\d+)", text)
@@ -1526,11 +1713,16 @@ def _socks5_http(socks_port, host_spec, path, timeout=6):
     return status, body
 
 
-def test_node(store, profile, node_id="", timeout=6):
-    """测一个节点通断/延迟/出口 IP。运行中测当前节点直接用已有核心;
-    否则临时起一个核心测完即关。结果存回节点 last_test 并保存。"""
+def test_node(store, profile, node_id="", timeout=10):
+    """测一个节点通断/延迟/出口 IP+位置。timeout 是总时长上限(秒),
+    含临时起核心;到点必返回,不会卡住界面。运行中测当前节点直接用
+    已有核心,否则临时起一个核心测完即关。结果存回节点 last_test。"""
     migrate_profile_nodes(profile)
-    target = None
+    deadline = time.monotonic() + timeout
+
+    def left():
+        return deadline - time.monotonic()
+
     if node_id:
         target = next((n for n in profile["nodes"] if n["id"] == node_id), None)
         if not target:
@@ -1545,38 +1737,74 @@ def test_node(store, profile, node_id="", timeout=6):
                         and entry["core_proc"].poll() is None
                         and active_node(profile)
                         and active_node(profile)["id"] == target["id"])
-    temp_entry = None
-    if use_existing:
-        socks_port = entry["core_port"]
-    else:
-        node = parse_node_link(target["link"])
-        proc, socks_port, config_file, log_fh = start_core(
-            store, profile, node, tag=f"-test-{target['id']}")
-        temp_entry = {"core_proc": proc, "core_config": config_file,
-                      "core_log": log_fh}
     result = {"ok": False, "latency_ms": None, "exit_ip": "",
-              "error": "", "at": int(time.time())}
+              "location": "", "error": "", "at": int(time.time())}
+    temp_entry = None
     try:
+        if use_existing:
+            socks_port = entry["core_port"]
+        else:
+            node = parse_node_link(target["link"])
+            proc, socks_port, config_file, log_fh = start_core(
+                store, profile, node, tag=f"-test-{target['id']}",
+                wait_timeout=max(1.0, min(5.0, left() - 2)))
+            temp_entry = {"core_proc": proc, "core_config": config_file,
+                          "core_log": log_fh}
+        if left() <= 0.5:
+            raise TimeoutError("测速超时")
         start = time.time()
-        status, _ = _socks5_http(socks_port, TEST_204_HOST, TEST_204_PATH, timeout)
+        # 通断步最多占总预算 60%,给查出口留时间
+        status, _ = _socks5_http(socks_port, TEST_204_HOST, TEST_204_PATH,
+                                 timeout=max(0.5, min(6.0, left() * 0.6)))
         result["latency_ms"] = int((time.time() - start) * 1000)
         if status not in (200, 204):
             raise ConnectionError(f"测速端点返回 {status}")
         result["ok"] = True
-        try:
-            _, body = _socks5_http(socks_port, TEST_IP_HOST, TEST_IP_PATH, timeout)
-            m = re.search(r"\d{1,3}(?:\.\d{1,3}){3}", body)
-            if m:
-                result["exit_ip"] = m.group(0)
-        except Exception:
-            pass  # 出口 IP 查不到不影响通断结论
+        # 出口 IP + 位置:先 ip-api 一次拿全,失败降级 ipify 只拿 IP;
+        # 查不到不影响通断结论,卡片只显示已有部分
+        if left() > 0.5:
+            try:
+                _, body = _socks5_http(socks_port, TEST_GEO_HOST,
+                                       TEST_GEO_PATH,
+                                       timeout=max(0.5, min(4.0, left())))
+                m = re.search(r"\{.*\}", body, re.S)
+                geo = json.loads(m.group(0)) if m else {}
+                if geo.get("status") == "success":
+                    result["exit_ip"] = str(geo.get("query") or "")
+                    parts = []
+                    for key in ("country", "regionName", "city"):
+                        val = str(geo.get(key) or "").strip()
+                        if val and val not in parts:
+                            parts.append(val)
+                    result["location"] = " · ".join(parts[:2]) \
+                        if len(parts) > 1 else (parts[0] if parts else "")
+                    if len(parts) > 2:
+                        result["location"] = " · ".join(
+                            [parts[0], parts[-1]])
+            except Exception:
+                pass
+        if not result["exit_ip"] and left() > 0.5:
+            try:
+                _, body = _socks5_http(socks_port, TEST_IP_HOST,
+                                       TEST_IP_PATH,
+                                       timeout=max(0.5, min(3.0, left())))
+                m = re.search(r"\d{1,3}(?:\.\d{1,3}){3}", body)
+                if m:
+                    result["exit_ip"] = m.group(0)
+            except Exception:
+                pass
+    except TimeoutError:
+        result["error"] = "测速超时(节点可能不通)"
     except Exception as e:
         result["error"] = str(e)[:120] or e.__class__.__name__
     finally:
         if temp_entry:
             _stop_core(temp_entry)
     target["last_test"] = result
-    save_store(store)
+    try:
+        save_store(store)
+    except Exception:
+        pass  # 落盘失败不挡测速结果返回
     return result
 
 
@@ -3036,7 +3264,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_store(store)
                 self._send_json({"ok": True})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -3048,6 +3276,12 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "launch":
                     launch_profile(store, profile)
                     self._send_json({"ok": True})
+                elif action == "open-site":
+                    launched, message = open_site(
+                        store, profile, str(body.get("site_id", "")),
+                        str(body.get("url", "")))
+                    self._send_json({"ok": True, "launched": launched,
+                                     "message": message})
                 elif action == "focus":
                     self._send_json({"ok": True,
                                      "focused": focus_profile_window(profile)})
@@ -3152,8 +3386,8 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .btn-ghost:hover{border-color:var(--blue);color:var(--blue)}
 .btn-exit{background:#fff;border:1px solid #fecaca;color:#dc2626;font-weight:600}
 .btn-exit:hover{background:#fef2f2;border-color:#dc2626}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px;margin-top:20px}
-.card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:22px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative;overflow:hidden}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;margin-top:16px}
+.card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:14px 16px 12px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative}
 .card::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:var(--c,var(--blue))}
 .card:hover{transform:translateY(-3px);box-shadow:0 14px 30px rgba(37,99,235,.15)}
 .swatches{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}
@@ -3161,17 +3395,33 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .swatches input{position:absolute;opacity:0;width:0}
 .swatches .sw{display:block;width:30px;height:30px;border-radius:50%;border:3px solid transparent;transition:.15s}
 .swatches label:has(input:checked) .sw{border-color:#fff;box-shadow:0 0 0 2.5px var(--ink);transform:scale(1.12)}
-.card h3{font-size:18px;display:flex;align-items:center;gap:10px}
-.avatar{width:40px;height:40px;border-radius:12px;background:linear-gradient(120deg,#dbeafe,#ede9fe);display:grid;place-items:center;color:var(--blue);flex:none}
-.meta{color:var(--muted);font-size:13px;margin-top:12px;line-height:1.9;word-break:break-all}
+.card h3{font-size:16px;display:flex;align-items:center;gap:8px}
+.avatar{width:30px;height:30px;border-radius:9px;background:linear-gradient(120deg,#dbeafe,#ede9fe);display:grid;place-items:center;color:var(--blue);flex:none}
+.meta{color:var(--muted);font-size:12.5px;margin-top:7px;line-height:1.55;word-break:break-all}
+.sites{margin-top:7px;max-height:132px;overflow-y:auto;display:flex;flex-direction:column;gap:3px}
+.siterow{display:flex;align-items:center;gap:6px;font-size:13px;line-height:1.35;background:#f8faff;border:1px solid #e8edff;border-radius:8px;padding:3px 8px}
+.siterow .site{color:var(--deep);font-weight:600;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%}
+.siterow .site:hover{text-decoration:underline}
+.siterow .acct{color:var(--ink);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.siterow .acct.none{color:var(--muted);font-size:12px}
+.morewrap{position:relative}
+.moremenu{position:absolute;right:0;bottom:calc(100% + 6px);background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 34px rgba(20,20,43,.18);padding:6px;z-index:20;min-width:150px;display:none}
+.moremenu.open{display:block}
+.moremenu button{display:block;width:100%;text-align:left;background:none;padding:8px 12px;border-radius:8px;font-size:14px;white-space:nowrap}
+.moremenu button:hover{background:#eef2ff}
+.moremenu button.danger{color:#dc2626}
+.siterow-form{display:flex;gap:8px;margin-top:8px}.siterow-form input{flex:1}
+.siterow-form .del{flex:none;padding:6px 12px;background:#fff;border:1px solid var(--line);color:#dc2626;border-radius:10px}
 .tag{display:inline-block;padding:2px 10px;border-radius:999px;background:#eef2ff;color:var(--deep);font-size:12px;margin-right:6px}
 .dot{width:9px;height:9px;border-radius:50%;background:#cbd5e1;display:inline-block}
 .dot.on{background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.18)}
-.actions{display:flex;gap:8px;margin-top:16px}.actions .btn{flex:1}
+.actions{display:flex;gap:8px;margin-top:10px;flex-wrap:nowrap}
+.actions button{padding:7px 14px;border-radius:10px;white-space:nowrap;font-size:14px;line-height:1.2}
+.actions .btn{flex:1}
 .grouphead{display:flex;align-items:center;gap:12px;margin:26px 0 4px}
 .grouphead h2{font-size:19px}.grouphead .hint{flex:1}
 .grouphead button{padding:7px 14px}
-.nodesel{width:100%;margin-top:14px;padding:10px 12px;border:1.5px solid var(--line);border-radius:12px;font:inherit;background:#f8faff;color:var(--ink)}
+.nodesel{width:100%;margin-top:9px;padding:7px 10px;border:1.5px solid var(--line);border-radius:12px;font:inherit;background:#f8faff;color:var(--ink)}
 .nodesel:focus{outline:none;border-color:var(--blue)}
 .nodelist{margin-top:8px;display:flex;flex-direction:column;gap:8px}
 .noderow{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1.5px solid var(--line);border-radius:12px;font-size:14px}
@@ -3220,8 +3470,10 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01">
 <label>分组(可空,如:Hark 账号组;同组可一键全开全关)</label>
 <input id="f_group" list="groupList" placeholder="如:Hark 账号组"><datalist id="groupList"></datalist>
-<label>账号备注(账号邮箱/用户名,方便找号;只记账号,不存密码——密码靠浏览器自带保存)</label>
-<input id="f_account" placeholder="如:wz01@example.com">
+<label>网站 + 账号(一个网站一行,对应账号备注;只记账号,不存密码——密码靠浏览器自带保存)</label>
+<div id="siteRows"></div>
+<button type="button" class="btn-ghost" style="margin-top:8px;padding:7px 14px" onclick="addSiteRow()">＋ 添加网站</button>
+<p class="hint">第一个网站是启动时默认打开的;卡片上点网站名可打开,点复制可复制账号。</p>
 <label>快捷键(启动/聚焦这个环境;管理界面内可用,Windows 下系统级也可用)</label>
 <select id="f_hotkey" class="nodesel" style="margin-top:0">
 <option value="">不绑</option>
@@ -3232,7 +3484,6 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <option value="9">Ctrl+Alt+9</option></select>
 <label>标记颜色(卡片色条 + 窗口标题圆点 + 页面顶部色条同色)</label>
 <div class="swatches" id="f_colors"></div>
-<label>起始网址</label><input id="f_start_url" placeholder="如:hark.com">
 <label>出口方式</label>
 <div class="modes">
 <label><input type="radio" name="proxy_mode" value="none" onchange="toggleMode()">直连</label>
@@ -3293,15 +3544,21 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn">导入</button></div></form></dialog>
 <div id="toast"></div>
 <script>
-const $=id=>document.getElementById(id);let profiles=[],lastGroups=[];
+const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
 function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
 const TOKEN='__XPB_TOKEN__';
-async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};const r=await fetch(path,opt);const d=await r.json();if(!r.ok)throw new Error(d.error||'出错了');return d}
+async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};
+  const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),opt.timeoutMs||20000);
+  try{const r=await fetch(path,{...opt,signal:ctl.signal});const d=await r.json();
+    if(!r.ok)throw new Error(d.error||'出错了');return d}
+  catch(e){if(e.name==='AbortError')throw new Error('请求超时,请重试');throw e}
+  finally{clearTimeout(timer)}}
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const PALETTE=['#2563eb','#16a34a','#ea580c','#9333ea','#dc2626','#eab308','#92400e','#111827','#64748b'];
 $('f_colors').innerHTML=PALETTE.map(c=>`<label><input type="radio" name="f_color" value="${c}"><span class="sw" style="background:${c}"></span></label>`).join('');
 async function load(){
-  const d=await api('/api/profiles');profiles=d.profiles;
+  if(loadBusy)return;loadBusy=true;
+  try{const d=await api('/api/profiles');profiles=d.profiles;
   $('browserInfo').textContent=d.browser_path?('浏览器:'+(d.browser_label?d.browser_label+' · ':'')+d.browser_path)
     :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在设置里点「选择…」选浏览器');
   $('browserLabelInfo').textContent=d.browser_label?('当前使用:'+d.browser_label):'';
@@ -3314,25 +3571,32 @@ async function load(){
   $('groupList').innerHTML=[...new Set(profiles.map(p=>p.group).filter(Boolean))]
     .map(g=>`<option value="${esc(g)}">`).join('');
   renderProfiles();
+  }catch(e){/* 后端忙/重启时下轮再刷,不堆积请求 */}
+  finally{loadBusy=false}
 }
 function renderProfiles(){
   const q=($('searchBox').value||'').trim().toLowerCase();
-  const shown=!q?profiles:profiles.filter(p=>[p.name,p.group,p.account,p.note,p.start_url,p.node_name]
+  const shown=!q?profiles:profiles.filter(p=>[p.name,p.group,p.account,p.note,p.start_url,p.node_name,
+    ...(p.sites||[]).flatMap(s=>[s.url,s.account])]
     .some(v=>String(v||'').toLowerCase().includes(q)));
   if(!shown.length&&profiles.length){
     $('groups').innerHTML='<div class="empty">没有匹配「'+esc(q)+'」的环境</div>';return}
   const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
     <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
     ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
+    ${(p.sites||[]).length?`<div class="sites">${p.sites.map(s=>`<div class="siterow">
+      <span class="site" title="打开 ${esc(s.url)}" onclick="openSite('${p.id}','${s.id}')">${esc(s.url.replace(/^https?:\/\//,''))}</span>
+      ${s.account?`<span class="acct" title="${esc(s.account)}">${esc(s.account)}</span><button class="copybtn" onclick="copyText('${esc(s.account)}')">复制</button>`
+                 :'<span class="acct none">未填账号(编辑里填)</span>'}
+    </div>`).join('')}</div>`
+    :'<div class="sites"><div class="siterow"><span class="acct none">未填账号 · 编辑里添加网站+账号</span></div></div>'}
     <div class="meta">
-      ${p.start_url?`<span class="tag">${esc(p.start_url)}</span>`:''}
       ${p.has_node?`<span class="tag">节点 ${esc(p.node_protocol)}${p.node_name?' · '+esc(p.node_name):''}${(p.nodes||[]).length>1?` (共${p.nodes.length}个)`:''}</span>`
         :(p.proxy_mode==='manual'&&p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
       ${p.lang?`<span class="tag">${esc(p.lang)}</span>`:''}${p.timezone?`<span class="tag">${esc(p.timezone)}</span>`:''}
       ${p.has_subscription?`<span class="tag">订阅 ${p.subscription_node_count} 节点${p.subscription_host?' · '+esc(p.subscription_host):''}</span>`:''}
       ${p.auto_switch?`<span class="tag">自动切换${p.auto_paused?'(已暂停,重启恢复)':''}</span>`:''}
       ${p.last_switch?`<div>上次切换:${esc(p.last_switch.from_name||'—')} → ${esc(p.last_switch.to_name||'—')}(${esc(p.last_switch.reason||'')})</div>`:''}
-      ${p.account?`<div>账号:${esc(p.account)}<button class="copybtn" onclick="copyAccount('${p.id}')">复制</button></div>`:''}
       ${p.hotkey?`<span class="tag">快捷键 Ctrl+Alt+${esc(p.hotkey)}</span>`:''}
       ${p.traffic&&(p.traffic.available||p.traffic.total_up||p.traffic.total_down)?`<div>流量 本次 ↑${fmtBytes(p.traffic.session_up)} ↓${fmtBytes(p.traffic.session_down)} · 累计 ↑${fmtBytes(p.traffic.total_up)} ↓${fmtBytes(p.traffic.total_down)}</div>`:''}
       ${p.has_subscription&&p.subscription_last_result?`<div>订阅上次刷新:${new Date(p.subscription_last_result.at*1000).toLocaleString()} ${p.subscription_last_result.ok?'✔':'✘'} ${esc(p.subscription_last_result.message||'')}${p.subscription_auto_hours?`(每${p.subscription_auto_hours}小时自动)`:''}</div>`:''}
@@ -3342,15 +3606,18 @@ function renderProfiles(){
       ${p.nodes.map(n=>`<option value="${esc(n.id)}" ${n.active?'selected':''}>${n.active?'● ':'○ '}${esc(n.protocol)}${n.name?' · '+esc(n.name):''}</option>`).join('')}
     </select>`:''}
     ${(()=>{const n=(p.nodes||[]).find(x=>x.active);const t=n&&n.last_test;
-      return t?`<div class="meta">${t.ok?`测速 ✔ ${t.latency_ms}ms${t.exit_ip?' · 出口 '+esc(t.exit_ip):''}`:'测速 ✘ 不通'+(t.error?'('+esc(t.error)+')':'')}</div>`:''})()}
+      return t?`<div class="meta">${t.ok?`测速 ✔ ${t.latency_ms}ms${t.exit_ip?' · 出口 '+esc(t.exit_ip):''}${t.location?'('+esc(t.location)+')':''}`:'测速 ✘ 不通'+(t.error?'('+esc(t.error)+')':'')}${t.at?' · '+new Date(t.at*1000).toLocaleString() :''}</div>`:''})()}
     <div class="actions">
       ${p.running?`<button class="btn" onclick="act('${p.id}','stop')">关闭窗口</button>`
                  :`<button class="btn" onclick="act('${p.id}','launch')">启动</button>`}
-      ${(p.nodes||[]).length?`<button class="btn-ghost" onclick="testNode('${p.id}',this)">测速</button>`:''}
-      ${p.has_subscription?`<button class="btn-ghost" onclick="refreshSub('${p.id}',this)">刷新订阅</button>`:''}
-      <button class="btn-ghost" onclick="cloneProfile('${p.id}')">复制</button>
+      ${(p.nodes||[]).length?`<button class="btn-ghost" ${testingIds.has(p.id)?'disabled':''} onclick="testNode('${p.id}',this)">${testingIds.has(p.id)?'测速中…':'测速'}</button>`:''}
       <button class="btn-ghost" onclick="openForm('${p.id}')">编辑</button>
-      <button class="btn-ghost" onclick="del('${p.id}')">删除</button>
+      <span class="morewrap"><button class="btn-ghost" onclick="toggleMore(event,'${p.id}')">更多</button>
+      <span class="moremenu" id="more-${p.id}">
+        ${p.has_subscription?`<button onclick="refreshSub('${p.id}',this)">刷新订阅</button>`:''}
+        <button onclick="cloneProfile('${p.id}')">复制环境</button>
+        <button class="danger" onclick="del('${p.id}')">删除环境</button>
+      </span></span>
     </div></article>`;
   const groupNames=[...new Set(shown.map(p=>p.group||''))];
   const ordered=groupNames.filter(g=>g).concat(groupNames.includes('')?['']:[]);
@@ -3372,14 +3639,29 @@ async function switchNode(id,nodeId){
     toast(d.message||'已切换')}catch(e){toast(e.message)}
   load()}
 async function testNode(id,btn){
-  btn.disabled=true;btn.textContent='测速中…';
-  try{const d=await api(`/api/profiles/${id}/test-node`,{method:'POST',
+  if(testingIds.has(id))return;
+  testingIds.add(id);btn.disabled=true;btn.textContent='测速中…';
+  try{const d=await api(`/api/profiles/${id}/test-node`,{method:'POST',timeoutMs:15000,
     headers:{'Content-Type':'application/json'},body:'{}'});
     const r=d.result;
-    toast(r.ok?`通 ✔ ${r.latency_ms}ms${r.exit_ip?' 出口 '+r.exit_ip:''}`
+    toast(r.ok?`通 ✔ ${r.latency_ms}ms${r.exit_ip?' 出口 '+r.exit_ip:''}${r.location?'('+r.location+')':''}`
               :'不通 ✘ '+(r.error||''));
   }catch(e){toast(e.message)}
-  load()}
+  finally{testingIds.delete(id);load()}}
+function toggleMore(ev,id){ev.stopPropagation();
+  document.querySelectorAll('.moremenu.open').forEach(m=>{
+    if(m.id!=='more-'+id)m.classList.remove('open')});
+  $('more-'+id).classList.toggle('open')}
+document.addEventListener('click',()=>
+  document.querySelectorAll('.moremenu.open').forEach(m=>m.classList.remove('open')));
+async function openSite(id,siteId){
+  try{const d=await api(`/api/profiles/${id}/open-site`,{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({site_id:siteId})});
+    toast(d.message||'已打开');setTimeout(load,600)}catch(e){toast(e.message)}}
+async function copyText(t){
+  try{await navigator.clipboard.writeText(t);toast('已复制账号')}
+  catch(e){toast('复制失败,请手动复制')}}
 async function refreshSub(id,btn){
   if(btn){btn.disabled=true;btn.textContent='刷新中…'}
   try{const d=await api(`/api/profiles/${id}/refresh-subscription`,{method:'POST',
@@ -3435,7 +3717,16 @@ async function importBackup(input){
     const d=await r.json();
     if(!r.ok)throw new Error(d.error||'导入失败');
     toast(`已导入 ${d.imported} 个环境`);load()}catch(e){toast(e.message)}}
-let removeNodeIds=new Set(),formNodes=[];
+let removeNodeIds=new Set(),formNodes=[],formSites=[];
+function renderSiteRows(){
+  $('siteRows').innerHTML=formSites.map((s,i)=>`<div class="siterow-form">
+    <input placeholder="网站,如:hark.com" value="${esc(s.url)}"
+      oninput="formSites[${i}].url=this.value">
+    <input placeholder="账号邮箱/用户名" value="${esc(s.account)}"
+      oninput="formSites[${i}].account=this.value">
+    <button type="button" class="del" onclick="formSites.splice(${i},1);renderSiteRows()">删除</button>
+  </div>`).join('')||'<p class="hint">还没有网站,点下面添加</p>'}
+function addSiteRow(){formSites.push({url:'',account:''});renderSiteRows()}
 function renderNodeList(){
   const box=$('nodeList');
   const rows=formNodes.filter(n=>!removeNodeIds.has(n.id));
@@ -3453,8 +3744,11 @@ function toggleMode(){const m=document.querySelector('input[name=proxy_mode]:che
   $('box_node').style.display=m==='node'?'block':'none'}
 function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   $('formTitle').textContent=id?'编辑环境':'新建环境';
-  for(const k of['id','name','group','account','start_url','proxy','lang','timezone','user_agent','note'])
+  for(const k of['id','name','group','proxy','lang','timezone','user_agent','note'])
     $('f_'+k).value=p[k]||'';
+  formSites=(p.sites&&p.sites.length?p.sites:[{url:'',account:''}])
+    .map(s=>({id:s.id||'',url:s.url||'',account:s.account||''}));
+  renderSiteRows();
   $('f_node_link').value='';  // 链接含密钥不回填,只用于新增
   $('f_subscription_url').value='';  // 订阅含 token 不回填,留空=不改
   $('f_clear_subscription').checked=false;
@@ -3475,8 +3769,10 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   document.querySelector(`input[name=proxy_mode][value=${mode}]`).checked=true;
   toggleMode();dlg.showModal()}
 async function saveProfile(e){e.preventDefault();
-  const body={};for(const k of['name','group','account','start_url','proxy','lang','timezone','user_agent','note'])
+  const body={};for(const k of['name','group','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
+  body.sites=formSites.filter(s=>s.url.trim())
+    .map(s=>({id:s.id||'',url:s.url.trim(),account:s.account.trim()}));
   body.color=document.querySelector('input[name=f_color]:checked').value;
   body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
   body.node_links=$('f_node_link').value;
