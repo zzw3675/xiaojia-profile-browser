@@ -165,7 +165,7 @@ def unit_tests():
     _fp2 = app.sanitize_profile({"fingerprint_enabled": False}, existing=_fp)
     assert _fp2["fingerprint_enabled"] is False
     assert _fp2["fingerprint_seed"] == _fp["fingerprint_seed"], "种子应保持不变"
-    # ---- v0.6.8 首开 IP 检测:新环境首开只开检测页,不开起始网址
+    # ---- v0.6.8/v0.6.10 启动验 IP:每次启动只开检测页,不开起始网址
     assert app.ip_check_settings({}) == (
         True, ["https://ip.sb", "https://ipinfo.io"])
     assert app.ip_check_settings(
@@ -184,11 +184,11 @@ def unit_tests():
     _new = app.sanitize_profile({"name": "首开", "start_url": "hark.com"})
     assert _new["first_open_done"] is False
     _edited = app.sanitize_profile({"name": "首开改名"}, existing=_new)
-    assert _edited["first_open_done"] is False, "编辑保存不该重置/消耗首开"
+    assert _edited["first_open_done"] is False, "编辑保存不该重置旧标记"
     _old = app.sanitize_profile(
         {"name": "老环境改名"},
         existing={"id": "old1", "name": "老环境", "start_url": "hark.com"})
-    assert _old["first_open_done"] is True, "已有环境升级不受影响"
+    assert _old["first_open_done"] is True, "旧标记兼容保留"
     # ---- v0.6.9 退出清扫残留:只认本工具自己的进程,不误杀
     _base = r"C:\Tools\xiaojia-profile-browser"
     _data = _base + r"\data"
@@ -258,17 +258,20 @@ def unit_tests():
         _cmd = _launch(_store, _new)
         assert "https://ip.sb" in _cmd and "https://ipinfo.io" in _cmd, _cmd
         assert not any("hark.com" in c for c in _cmd), _cmd
-        assert _new["first_open_done"] is True and _saved, "首开后应落盘标记"
-        _cmd = _launch(_store, _new)  # 第二次正常开起始网址
-        assert "https://hark.com" in _cmd, _cmd
-        # 已有环境(无标记)直接开起始网址
+        _cmd = _launch(_store, _new)  # v0.6.10:第二次启动照样先验 IP
+        assert "https://ip.sb" in _cmd and "https://ipinfo.io" in _cmd, _cmd
+        assert not any("hark.com" in c for c in _cmd), _cmd
+        # 已有/老环境(无标记)每次启动也先验 IP,不开起始网址
         _legacy = {"id": "legacy1", "name": "老", "start_url": "hark.com",
-                   "proxy_mode": "none"}
-        assert "https://hark.com" in _launch({"profiles": [_legacy]}, _legacy)
-        # 设置关掉:首开直接开起始网址,且标记照样消耗
+                   "proxy_mode": "none", "first_open_done": True}
+        _cmd = _launch({"profiles": [_legacy]}, _legacy)
+        assert "https://ip.sb" in _cmd, _cmd
+        assert not any("hark.com" in c for c in _cmd), _cmd
+        # 设置关掉:启动直接开起始网址
         _off = app.sanitize_profile({"name": "关", "start_url": "hark.com"})
         _cmd = _launch({"profiles": [_off], "first_open_ip_check": False}, _off)
-        assert "https://hark.com" in _cmd and _off["first_open_done"] is True
+        assert "https://hark.com" in _cmd, _cmd
+        assert "https://ip.sb" not in _cmd, _cmd
         # 自定义检测页
         _custom = app.sanitize_profile({"name": "自定义", "start_url": "hark.com"})
         _cmd = _launch({"profiles": [_custom],
@@ -276,16 +279,47 @@ def unit_tests():
                         "ip_check_url2": "https://example.org/ip"}, _custom)
         assert "https://example.com/ip" in _cmd, _cmd
         assert "https://example.org/ip" in _cmd, _cmd
-        # 显式打开网站/密码导入页不拦截、不消耗首开标记
+        # 显式打开网站/密码导入页不拦截
         _exp = app.sanitize_profile({"name": "显式", "start_url": "hark.com"})
         _cmd = _launch({"profiles": [_exp]}, _exp,
                        override=app.PASSWORD_IMPORT_URL)
         assert app.PASSWORD_IMPORT_URL in _cmd
-        assert _exp["first_open_done"] is False
-        # 克隆是新环境,首开先验 IP
+        assert "https://ip.sb" not in _cmd, _cmd
+        # 克隆环境启动同样先验 IP
         _clone_store = {"profiles": [_old]}
         _clone = app.clone_profile(_clone_store, _old)
-        assert _clone["first_open_done"] is False
+        _cmd = _launch(_clone_store, _clone)
+        assert "https://ip.sb" in _cmd, _cmd
+        # 「验IP」未运行:启动只开两个检测页(关了开关也验,手动操作)
+        _chk = app.sanitize_profile({"name": "验", "start_url": "hark.com"})
+        _launched, _msg = app.open_ip_check(
+            {"profiles": [_chk], "first_open_ip_check": False}, _chk)
+        _entry = app._running.pop(_chk["id"], None)
+        if _entry and _entry.get("stop_event"):
+            _entry["stop_event"].set()
+        assert _launched and "IP" in _msg
+        # 「验IP」运行中:现有窗口新开两个标签,不开起始网址
+        _opened = []
+        class _Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"{}"
+        _orig_urlopen = app.urllib.request.urlopen
+        app.urllib.request.urlopen = lambda req, timeout=5: (
+            _opened.append(req.full_url), _Resp())[1]
+        try:
+            app._running[_chk["id"]] = {
+                "proc": _FakeProc(), "debug_port": 29999,
+                "started_at": app.time.time(), "cdp_checked_at": 0}
+            _launched, _msg = app.open_ip_check({"profiles": [_chk]}, _chk)
+        finally:
+            app.urllib.request.urlopen = _orig_urlopen
+            app._running.pop(_chk["id"], None)
+        assert not _launched and len(_opened) == 2, _opened
+        assert any("ip.sb" in u for u in _opened), _opened
+        assert any("ipinfo.io" in u for u in _opened), _opened
+        assert not any("hark.com" in u for u in _opened), _opened
+        assert "验IP" in app.INDEX_HTML and "check-ip" in app.INDEX_HTML
     finally:
         for _k, _v in _orig_launch.items():
             setattr(app, _k, _v)
@@ -1342,7 +1376,7 @@ def main():
                        "--lang=en-US", "--user-agent=TestUA/1.0",
                        "https://ip.sb"]:
             assert needle in args, f"命令缺 {needle}: {args}"
-        # v0.6.8:新环境首开只开两个 IP 检测页,不开起始网址
+        # v0.6.10:每次启动只开两个 IP 检测页,不开起始网址
         assert "https://ipinfo.io" in args, args
         assert "https://example.com" not in args, args
         listing = call("GET", "/api/profiles")["profiles"]
@@ -1351,10 +1385,21 @@ def main():
         call("POST", f"/api/profiles/{p['id']}/stop", {})
         time.sleep(0.5)
         assert call("GET", "/api/profiles")["profiles"][0]["running"] is False
-        # 第二次启动正常开起始网址
+        # 第二次启动照样先验 IP,不开起始网址
         call("POST", f"/api/profiles/{p['id']}/launch", {})
         time.sleep(0.5)
-        assert "https://example.com" in (tmp / "args.txt").read_text()
+        args = (tmp / "args.txt").read_text()
+        assert "https://ip.sb" in args and "https://ipinfo.io" in args, args
+        assert "https://example.com" not in args, args
+        call("POST", f"/api/profiles/{p['id']}/stop", {})
+        time.sleep(0.5)
+        # 「验IP」接口:未运行启动只开检测页
+        out = call("POST", f"/api/profiles/{p['id']}/check-ip", {})
+        assert out["ok"] and out["launched"], out
+        time.sleep(0.5)
+        args = (tmp / "args.txt").read_text()
+        assert "https://ip.sb" in args and "https://ipinfo.io" in args, args
+        assert "https://example.com" not in args, args
         call("POST", f"/api/profiles/{p['id']}/stop", {})
         time.sleep(0.5)
 
@@ -1516,7 +1561,7 @@ def main():
         call("PUT", f"/api/profiles/{np['id']}", {"route_mode": ""})
         call("POST", "/api/settings", {"route_mode": "global",
              "custom_direct_domains": "", "custom_proxy_domains": ""})
-        # ---- v0.6.8 首开 IP 检测设置:保存/回读/坏地址拒绝
+        # ---- 启动验 IP 设置:保存/回读/坏地址拒绝
         _lst = call("GET", "/api/profiles")
         assert _lst["first_open_ip_check"] is True, _lst
         assert _lst["ip_check_url"] == "https://ip.sb", _lst
@@ -1704,10 +1749,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.9"
+        assert call("GET", "/api/health")["version"] == "0.6.10"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.9" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.10" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",

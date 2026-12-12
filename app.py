@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.9"
+VERSION = "0.6.10"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -205,10 +205,11 @@ def route_mode_of(store, profile=None):
     return mode if mode in ROUTE_MODES else "global"
 
 
-# ---------------------------------------------------------------- 首开 IP 检测(v0.6.8)
-# 新建环境第一次正常启动只打开 IP 检测页核对出口,不打开起始网址/
+# ---------------------------------------------------------------- 启动验 IP(v0.6.8 首开,v0.6.10 改每次)
+# 所有环境每次正常启动只打开 IP 检测页核对出口,不打开起始网址/
 # 网站账号页(如 Hark)——先确认出口 IP 对了再手动开要用的网页。
-# 设置里可开关(默认开)、可改检测页地址;已有环境(无标记)不受影响。
+# 设置里可开关(默认开)、可改检测页地址;卡片「验IP」随时手动验。
+# 配置键沿用 first_open_ip_check,旧配置升级不用迁移。
 DEFAULT_IP_CHECK_URL = "https://ip.sb"
 DEFAULT_IP_CHECK_URL2 = "https://ipinfo.io"
 
@@ -807,8 +808,8 @@ def sanitize_profile(raw, existing=None):
     if "id" not in p:
         p["id"] = uuid.uuid4().hex[:12]
         p["created_at"] = int(time.time())
-    # 首开 IP 检测(v0.6.8):新建环境未首开;已有环境无标记按已首开,
-    # 升级不受影响。标记只由启动流程改,编辑保存不重置。
+    # first_open_done 为旧版首开标记,v0.6.10 起每次启动都验 IP,
+    # 标记保留兼容旧数据,不再影响启动打开什么。
     if existing is None:
         p["first_open_done"] = False
     elif "first_open_done" not in p:
@@ -2202,7 +2203,8 @@ def watch_process(profile_id, stop_event):
             return
 
 
-def launch_profile(store, profile, start_url_override=""):
+def launch_profile(store, profile, start_url_override="",
+                   start_urls_override=None):
     browser = resolve_browser(store)
     if not browser:
         raise RuntimeError("没探测到 Chrome/Edge,请在设置里手动填浏览器路径")
@@ -2235,14 +2237,15 @@ def launch_profile(store, profile, start_url_override=""):
         effective_proxy = f"socks5://127.0.0.1:{relay.port}"
     debug_port = alloc_debug_port()
     launch_view = dict(profile)
-    # 首开 IP 检测(v0.6.8):新建环境第一次正常启动只开检测页,
-    # 不开起始网址/网站页;显式打开某网站/密码导入页(override)
-    # 是用户主动操作,不拦截也不消耗首开标记,下次正常启动仍先验 IP。
-    first_open = (not start_url_override
-                  and not profile.get("first_open_done", True))
-    if start_url_override:
+    # 启动验 IP(v0.6.10):所有环境每次正常启动只开检测页,不开
+    # 起始网址/网站页,确认出口后再手动开;显式打开某网站/密码
+    # 导入页/点「验IP」(override)是用户主动操作,不拦截。
+    if start_urls_override:
+        launch_view["start_url"] = start_urls_override[0]
+        launch_view["start_urls"] = list(start_urls_override)
+    elif start_url_override:
         launch_view["start_url"] = start_url_override
-    elif first_open:
+    else:
         enabled, check_urls = ip_check_settings(store)
         if enabled:
             # 两个检测页两个标签页都打开,不打开起始网址
@@ -2263,17 +2266,6 @@ def launch_profile(store, profile, start_url_override=""):
                  auto_paused=False, started_at=time.time(),
                  cdp_checked_at=0, cdp_no_page=0)
     _running[profile["id"]] = entry
-    if first_open:
-        # 启动成功才算首开完成并落盘;保存失败不拦使用,下次再验一次
-        profile["first_open_done"] = True
-        for _p in store.get("profiles", []):
-            if _p.get("id") == profile.get("id"):
-                _p["first_open_done"] = True
-        try:
-            with _lock:
-                save_store(store)
-        except Exception:
-            pass
     threading.Thread(target=watch_process,
                      args=(profile["id"], stop_event), daemon=True).start()
     if mode == "node" and profile.get("auto_switch"):
@@ -2318,6 +2310,34 @@ def open_site(store, profile, site_id="", url=""):
         return False, "已在环境窗口打开"
     launch_profile(store, profile, start_url_override=target)
     return True, "已启动环境并打开网站"
+
+
+def open_ip_check(store, profile):
+    """卡片「验IP」:只打开两个 IP 检测页,不开起始网址/Hark。
+    运行中在现有窗口新开两个标签页,未运行启动窗口只开检测页。
+    手动验不受设置开关影响。返回 (launched, message)。"""
+    _enabled, check_urls = ip_check_settings(store)
+    if is_running(profile["id"]):
+        entry = _running[profile["id"]]
+        opened, errors = 0, []
+        for target in check_urls:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{entry['debug_port']}/json/new?"
+                + quote(target, safe=""),
+                method="PUT")
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                opened += 1
+            except Exception as e:
+                errors.append(str(e))
+        if not opened:
+            raise RuntimeError(f"在窗口里打开 IP 检测页失败:{errors[0]}")
+        if errors:
+            return False, f"已打开 {opened} 个 IP 检测页,另一个没打开"
+        return False, "已在环境窗口打开 IP 检测页"
+    launch_profile(store, profile, start_urls_override=check_urls)
+    return True, "已启动环境,只打开 IP 检测页"
 
 
 # ---------------------------------------------------------------- 密码导入
@@ -3612,7 +3632,7 @@ def clone_profile(store, profile, copy_data=False):
     if new.get("active_node_id") in id_map:
         new["active_node_id"] = id_map[new["active_node_id"]]
     new["hotkey"] = ""  # 快捷键唯一,不随复制带走
-    new["first_open_done"] = False  # 副本是新环境,首开先验出口 IP
+    new["first_open_done"] = False  # 旧版首开标记,兼容保留
     new["fingerprint_seed"] = uuid.uuid4().hex  # 副本是另一个环境,指纹要不同
     new["traffic_total_up"] = 0
     new["traffic_total_down"] = 0
@@ -5439,7 +5459,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "route_changed": route_changed,
                                  **restarted})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|open-password-import|import-password-sites|cache-info|clear-cache)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|check-ip|open-password-import|import-password-sites|cache-info|clear-cache)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -5455,6 +5475,10 @@ class Handler(BaseHTTPRequestHandler):
                     launched, message = open_site(
                         store, profile, str(body.get("site_id", "")),
                         str(body.get("url", "")))
+                    self._send_json({"ok": True, "launched": launched,
+                                     "message": message})
+                elif action == "check-ip":
+                    launched, message = open_ip_check(store, profile)
                     self._send_json({"ok": True, "launched": launched,
                                      "message": message})
                 elif action == "open-password-import":
@@ -5823,13 +5847,13 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <textarea id="s_custom_direct" placeholder="如:example.cn&#10;mycompany.com"></textarea>
 <label>自定义走节点域名(一行一个,优先级最高)</label>
 <textarea id="s_custom_proxy" placeholder="如:google.com&#10;youtube.com"></textarea>
-<div class="sect">新环境首开</div>
-<label class="checkrow"><input type="checkbox" id="s_first_open_ip_check" checked>新环境第一次打开只开 IP 检测页(先核对出口 IP,不打开起始网址/Hark 等要用的网页;第二次起正常)</label>
+<div class="sect">启动验 IP</div>
+<label class="checkrow"><input type="checkbox" id="s_first_open_ip_check" checked>所有环境每次启动只开 IP 检测页(先核对出口 IP,不打开起始网址/Hark 等要用的网页,确认后再手动开)</label>
 <label>IP 检测页地址 1</label>
 <input id="s_ip_check_url" placeholder="https://ip.sb">
 <label>IP 检测页地址 2</label>
 <input id="s_ip_check_url2" placeholder="https://ipinfo.io">
-<p class="hint">首开两个检测页两个标签页都打开,互相印证出口 IP;某个地址留空则只开另一个。新建/克隆/批量导入的环境首次正常启动生效;已有环境不受影响。手动点开某个网站、密码导入页不拦截。</p>
+<p class="hint">每次启动两个检测页两个标签页都打开,互相印证出口 IP;某个地址留空则只开另一个。新旧环境都一样。手动点开某个网站、密码导入页不拦截;卡片「验IP」随时手动验,运行中在窗口新开两个标签。</p>
 <div class="sect">快捷方式</div>
 <button type="button" class="btn-ghost" onclick="installShortcut()">加到开始菜单和桌面</button>
 <p class="hint">点一下把「小葭多账号隔离浏览器」加到开始菜单和桌面,以后不用打开文件夹点 start。也可以双击包里的 install_shortcut.bat。</p>
@@ -6007,6 +6031,7 @@ function renderProfiles(){
       ${p.running?`<button class="btn" onclick="act('${p.id}','stop')">关闭窗口</button>`
                  :`<button class="btn" onclick="act('${p.id}','launch')">启动</button>`}
       ${(p.nodes||[]).length?`<button class="btn-ghost" ${testingIds.has(p.id)?'disabled':''} onclick="testNode('${p.id}',this)">${testingIds.has(p.id)?'测速中…':'测速'}</button>`:''}
+      <button class="btn-ghost" onclick="checkIp('${p.id}',this)" title="只打开 IP 检测页核对出口,不打开起始网址">验IP</button>
       <button class="btn-ghost" onclick="openForm('${p.id}')">编辑</button>
       <span class="morewrap"><button class="btn-ghost" onclick="toggleMore(event,'${p.id}')">更多</button>
       <span class="moremenu" id="more-${p.id}">
@@ -6058,6 +6083,13 @@ async function openSite(id,siteId){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({site_id:siteId})});
     toast(d.message||'已打开');setTimeout(load,600)}catch(e){toast(e.message)}}
+async function checkIp(id,btn){
+  if(btn){btn.disabled=true;btn.textContent='验IP中…'}
+  try{const d=await api(`/api/profiles/${id}/check-ip`,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'});
+    toast(d.message||'已打开 IP 检测页');setTimeout(load,600)}
+  catch(e){toast(e.message)}
+  finally{if(btn){btn.disabled=false;btn.textContent='验IP'}}}
 async function copyText(t){
   try{await navigator.clipboard.writeText(t);toast('已复制账号')}
   catch(e){toast('复制失败,请手动复制')}}
