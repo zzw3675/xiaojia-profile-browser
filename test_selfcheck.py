@@ -222,6 +222,98 @@ def unit_tests():
         {"proxy_mode": "node", "remove_node_ids": [mp["nodes"][0]["id"]]},
         existing=mp)
     assert mp["nodes"] == [] and mp["proxy_mode"] == "none" and not mp["node_link"]
+
+    # ---- 订阅解析:明文 / base64 / Clash YAML / 坏条目跳过
+    sub_links = [FAKE_VLESS, jp,
+                 "ss://" + base64.urlsafe_b64encode(b"aes-256-gcm:fakepass").decode().rstrip("=")
+                 + "@sg.example.com:8388#新加坡"]
+    valid, bad = app.parse_subscription_text("\n".join(sub_links + ["不是链接", "vmess://xyz"]))
+    assert len(valid) == 3, valid
+    b64 = base64.b64encode("\n".join(sub_links).encode()).decode()
+    valid2, _ = app.parse_subscription_text(b64)
+    assert valid2 == sub_links, valid2
+    clash = (
+        "port: 7890\nproxies:\n"
+        "  - name: 美国Clash\n    type: vless\n    server: us.example.com\n"
+        "    port: 443\n    uuid: " + FAKE_UUID + "\n    tls: true\n"
+        "    servername: us.example.com\n    network: ws\n"
+        "    ws-opts:\n      path: /ws\n      headers:\n        Host: cdn.example.com\n"
+        "  - name: 日本Clash\n    type: trojan\n    server: jp.example.com\n"
+        "    port: 8443\n    password: fakepass\n    sni: jp.example.com\n"
+        "  - name: 旧VMess\n    type: vmess\n    server: old.example.com\n"
+        "    port: 443\n    uuid: " + FAKE_UUID + "\n"
+        "proxy-groups:\n  - name: 自动\n    type: select\n")
+    valid3, bad3 = app.parse_subscription_text(clash)
+    assert len(valid3) == 2 and bad3 == 1, (valid3, bad3)
+    n0 = app.parse_node_link(valid3[0])
+    assert n0["protocol"] == "vless" and n0["params"].get("type") == "ws"
+    assert n0["params"].get("host") == "cdn.example.com"
+    # 订阅刷新:手动节点保留,当前订阅节点按名+服务器匹配保 id,消失回落第一个
+    sp = app.sanitize_profile({"name": "订阅环境", "proxy_mode": "node",
+                               "node_links": jp,
+                               "subscription_url": "https://sub.example.com/x?token=SECRET",
+                               "auto_switch": True, "auto_interval_min": 3})
+    assert sp["auto_switch"] and sp["auto_interval_min"] == 3
+    pub = app.public_profile(sp)
+    assert pub["has_subscription"] and "SECRET" not in json.dumps(pub)
+    assert "subscription_url" not in pub
+    store = {"profiles": [sp]}
+    count, skipped = app.refresh_subscription(
+        store, sp, fetch_fn=lambda url: b64)
+    assert count == 3 and len(sp["nodes"]) == 4, sp["nodes"]  # 3 订阅 + 1 手动
+    assert sp["nodes"][-1]["source"] == "manual"
+    # 切到订阅的日本节点后刷新(节点改名消失)-> 回落订阅第一个
+    jp_sub = [n for n in sp["nodes"]
+              if n["source"] == "subscription" and n["name"] == "日本备用"][0]
+    sp["active_node_id"] = jp_sub["id"]
+    keep_id = [n for n in sp["nodes"] if n["name"] == "美国节点"][0]["id"]
+    new_b64 = base64.b64encode(
+        (FAKE_VLESS + "\nss://" + base64.urlsafe_b64encode(
+            b"aes-256-gcm:fakepass").decode().rstrip("=")
+         + "@sg.example.com:8388#新加坡").encode()).decode()
+    count, _ = app.refresh_subscription(store, sp, fetch_fn=lambda url: new_b64)
+    assert count == 2 and len(sp["nodes"]) == 3
+    assert sp["active_node_id"] == keep_id, "当前节点消失应回落订阅第一个且保 id"
+    # 当前节点还在时刷新保 id
+    app.refresh_subscription(store, sp, fetch_fn=lambda url: new_b64)
+    assert sp["active_node_id"] == keep_id
+
+    # ---- 自动切换:健康检查失败切下一个 / 手动暂停不切 / 启动选可用
+    class _FakeProc:
+        def poll(self):
+            return None
+    hp = app.sanitize_profile({"name": "自动环境", "proxy_mode": "node",
+                               "node_links": FAKE_VLESS + "\n" + jp,
+                               "auto_switch": True})
+    hstore = {"profiles": [hp]}
+    us_id, jp_id2 = hp["nodes"][0]["id"], hp["nodes"][1]["id"]
+    saved = (app.test_node, app.switch_node, dict(app._running))
+    switched = []
+    try:
+        app._running[hp["id"]] = {"proc": _FakeProc(), "core_proc": _FakeProc(),
+                                  "core_port": 1, "auto_paused": False}
+        # 当前(美国)不通,日本通 -> 切日本
+        app.test_node = lambda s, p, nid="", timeout=6: {"ok": nid == jp_id2}
+        app.switch_node = lambda s, p, nid, **kw: switched.append((nid, kw)) or (True, "ok")
+        assert app.health_check_once(hstore, hp) is True
+        assert switched and switched[0][0] == jp_id2
+        assert switched[0][1]["manual"] is False
+        # 手动暂停后不切
+        switched.clear()
+        app._running[hp["id"]]["auto_paused"] = True
+        assert app.health_check_once(hstore, hp) is False and not switched
+        app._running[hp["id"]]["auto_paused"] = False
+        # 当前通 -> 不切
+        app.test_node = lambda s, p, nid="", timeout=6: {"ok": True}
+        assert app.health_check_once(hstore, hp) is False and not switched
+        # 启动选可用:当前不通切到日本
+        app.test_node = lambda s, p, nid="", timeout=6: {"ok": nid == jp_id2}
+        picked = app.auto_pick_node(hstore, hp)
+        assert picked["id"] == jp_id2 and switched[-1][0] == jp_id2
+    finally:
+        app.test_node, app.switch_node = saved[0], saved[1]
+        app._running.clear()
+        app._running.update(saved[2])
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -240,7 +332,14 @@ def main():
         def log_message(self, *a):
             pass
         def do_GET(self):
-            if self.path.startswith("/generate_204"):
+            if self.path.startswith("/sub"):
+                links = (FAKE_VLESS + "\n"
+                         "trojan://fakepass@jp.example.com:8443?sni=jp.example.com#日本备用")
+                body = base64.b64encode(links.encode())
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            elif self.path.startswith("/generate_204"):
                 self.send_response(204); self.end_headers()
             else:
                 body = b'{"ip": "1.2.3.4"}'
@@ -395,6 +494,32 @@ def main():
         assert FAKE_UUID not in json.dumps(tr), "测速结果漏了密钥"
         call("POST", f"/api/profiles/{np['id']}/stop", {})
         time.sleep(0.5)
+        # ---- 订阅:本地假订阅服务器(base64)刷新 + 自动切换字段
+        sub_url = f"http://{target_host}/sub?token=SECRETTOKEN"
+        subp = call("POST", "/api/profiles", {
+            "name": "订阅环境", "start_url": "example.com",
+            "proxy_mode": "node", "subscription_url": sub_url,
+            "auto_switch": True, "auto_interval_min": 2})["profile"]
+        assert subp["has_subscription"] and subp["auto_switch"]
+        assert "SECRETTOKEN" not in json.dumps(subp), "订阅 token 漏了"
+        ref = call("POST", f"/api/profiles/{subp['id']}/refresh-subscription", {})
+        assert ref["count"] == 2, ref
+        assert ref["profile"]["subscription_node_count"] == 2
+        assert [n["source"] for n in ref["profile"]["nodes"]] == ["subscription"] * 2
+        assert ref["profile"]["node_name"] == "美国节点"
+        assert "SECRETTOKEN" not in json.dumps(
+            call("GET", "/api/profiles")), "列表漏了订阅 token"
+        # 无令牌刷订阅应 403
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/profiles/{subp['id']}/refresh-subscription",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("刷订阅接口无令牌应 403")
+        except Exception as e:
+            assert getattr(e, "code", None) == 403
+        call("DELETE", f"/api/profiles/{subp['id']}?wipe=1")
         # ---- 复制环境(连登录态)+ 分组一键全开全关
         marker = tmp / "data" / "profiles" / np["id"] / "marker.txt"
         marker.write_text("login-state")

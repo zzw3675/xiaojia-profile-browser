@@ -12,8 +12,10 @@ sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
 - 只监听 127.0.0.1,不对外提供服务(节点核心的本地入站同样只听 127.0.0.1)
 - 不存账号密码 / TOTP(干脆不做密码保险库);节点链接含密钥,只存本地
   配置文件(权限收紧 600),界面打码,接口不回显
-- 不联网上报、无遥测、无自动更新;唯一联网动作是用户在设置里点
-  「一键下载核心」时,从 sing-box 官方 GitHub 下载并校验 SHA256
+- 不联网上报、无遥测、无自动更新;联网动作只有用户主动触发的:
+  设置里点「一键下载核心」(从 sing-box 官方 GitHub 下载并校验 SHA256)、
+  点「刷新订阅」(只 GET 用户自己填的订阅地址)、节点测速/自动切换
+  健康检查(经节点请求测速端点)
 - 配置只存本地 JSON(data/profiles.json)
 
 只用 Python 标准库,免装依赖。Python 3.9+ 即可。
@@ -40,10 +42,10 @@ import zipfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -102,10 +104,11 @@ def assign_color(store, profile):
 
 
 # ---------------------------------------------------------------- 数据层
-def _node_entry(link):
+def _node_entry(link, source="manual"):
     node = parse_node_link(link)  # 非法抛 ValueError
     return {"id": uuid.uuid4().hex[:10], "link": link,
-            "name": node["name"], "protocol": node["protocol"]}
+            "name": node["name"], "protocol": node["protocol"],
+            "source": source if source in ("manual", "subscription") else "manual"}
 
 
 def active_node(p):
@@ -159,7 +162,11 @@ def migrate_profile_nodes(p):
             entry = {"id": str(n.get("id") or uuid.uuid4().hex[:10]),
                      "link": str(n["link"]).strip(),
                      "name": str(n.get("name", "")),
-                     "protocol": str(n.get("protocol", ""))}
+                     "protocol": str(n.get("protocol", "")),
+                     "source": n.get("source") if n.get("source") in
+                     ("manual", "subscription") else "manual"}
+            if isinstance(n.get("last_test"), dict):
+                entry["last_test"] = n["last_test"]
             if not entry["protocol"]:
                 try:
                     parsed = parse_node_link(entry["link"])
@@ -260,6 +267,27 @@ def sanitize_profile(raw, existing=None):
     if "color" in raw:
         p["color"] = valid_color(raw.get("color"))
     p.setdefault("proxy", "")
+    # ---- 订阅与自动切换(v0.4.0)
+    # subscription_url 含 token:界面不回显,传空串=不改,clear_subscription 才清除
+    if raw.get("clear_subscription"):
+        p["subscription_url"] = ""
+        p["subscription_updated_at"] = 0
+    elif str(raw.get("subscription_url", "")).strip():
+        sub_url = str(raw["subscription_url"]).strip()
+        if not re.match(r"^https?://", sub_url):
+            raise ValueError("订阅地址要以 http:// 或 https:// 开头")
+        p["subscription_url"] = sub_url
+    p.setdefault("subscription_url", "")
+    p.setdefault("subscription_updated_at", 0)
+    if "auto_switch" in raw:
+        p["auto_switch"] = bool(raw.get("auto_switch"))
+    p.setdefault("auto_switch", False)
+    if "auto_interval_min" in raw:
+        try:
+            p["auto_interval_min"] = max(1, min(120, int(raw["auto_interval_min"])))
+        except (TypeError, ValueError):
+            raise ValueError("自动检查间隔要填 1-120 的分钟数")
+    p.setdefault("auto_interval_min", 5)
 
     # ---- 节点列表增删
     remove_ids = raw.get("remove_node_ids") or []
@@ -317,6 +345,8 @@ def sanitize_profile(raw, existing=None):
     if mode == "node" and not p["nodes"]:
         if had_nodes:
             mode = "none"  # 节点删光了:回落直连,不报错卡住保存
+        elif p.get("subscription_url"):
+            pass  # 只填了订阅还没刷新:允许保存,刷新后才有节点
         else:
             raise ValueError("选了节点链接模式,但没填节点链接")
     p["proxy_mode"] = mode
@@ -330,14 +360,28 @@ def sanitize_profile(raw, existing=None):
 def public_profile(p, running=False):
     """给界面的环境表示:节点链接含密钥,绝不回显,只给协议与名称。"""
     migrate_profile_nodes(p)
-    out = {k: v for k, v in p.items() if k not in ("node_link", "nodes")}
+    out = {k: v for k, v in p.items()
+           if k not in ("node_link", "nodes", "subscription_url")}
     act = active_node(p)
     out["proxy_mode"] = proxy_mode_of(p)
     out["nodes"] = [{"id": n["id"], "name": n.get("name", ""),
                      "protocol": n.get("protocol", ""),
+                     "source": n.get("source", "manual"),
                      "active": bool(act and n["id"] == act["id"]),
                      "last_test": n.get("last_test") or None}
                     for n in p.get("nodes", [])]
+    # 订阅地址含 token 不回显,只给有没有 + 域名(方便认是哪家)
+    sub_url = str(p.get("subscription_url", ""))
+    out["has_subscription"] = bool(sub_url)
+    out["subscription_host"] = urlparse(sub_url).hostname or "" if sub_url else ""
+    out["subscription_node_count"] = sum(
+        1 for n in p.get("nodes", []) if n.get("source") == "subscription")
+    out.setdefault("subscription_updated_at", 0)
+    out["auto_switch"] = bool(p.get("auto_switch"))
+    out["auto_interval_min"] = int(p.get("auto_interval_min") or 5)
+    out["last_switch"] = p.get("last_switch") or None
+    entry = _running.get(p.get("id"))
+    out["auto_paused"] = bool(running and entry and entry.get("auto_paused"))
     out.setdefault("group", "")
     out["active_node_id"] = act["id"] if act else ""
     out["has_node"] = out["proxy_mode"] == "node" and bool(act)
@@ -572,6 +616,281 @@ def parse_node_link(link):
             raise ValueError("hysteria2 链接缺认证密码")
         node["password"] = cred
     return node
+
+
+# ---------------------------------------------------------------- 订阅解析
+_LINK_RE = re.compile(r"^(vless|trojan|ss|hysteria2|hy2)://\S+$", re.I)
+
+
+def _links_from_text(text):
+    links = []
+    for line in text.splitlines():
+        line = line.strip()
+        if _LINK_RE.match(line):
+            links.append(line)
+    return links
+
+
+def _yaml_scalar(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    if v.startswith("[") and v.endswith("]"):
+        return [_yaml_scalar(x) for x in v[1:-1].split(",") if x.strip()]
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    try:
+        return int(v)
+    except ValueError:
+        return v
+
+
+def _parse_clash_proxies(text):
+    """极简 Clash YAML proxies 段解析(标准库无 YAML,只认常见写法):
+    proxies: 下的 - name: ... 列表,含一层嵌套(ws-opts/grpc-opts/
+    reality-opts/headers)。返回 [dict]。"""
+    lines = text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if re.match(r"^proxies\s*:\s*$", line):
+            start = i + 1
+            break
+    if start is None:
+        return []
+    proxies, cur = [], None
+    base_indent = None
+    stack = []  # [(indent, dict)] 嵌套 dict 栈
+    for line in lines[start:]:
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+        if indent == 0 and not stripped.startswith("- "):
+            break  # proxies 段结束
+        if stripped.startswith("- "):
+            if base_indent is None:
+                base_indent = indent
+            if indent == base_indent:
+                cur = {}
+                proxies.append(cur)
+                stack = [(base_indent + 2, cur)]
+                stripped = stripped[2:].strip()
+                indent = base_indent + 2
+                if not stripped:
+                    continue
+            else:
+                continue  # 嵌套列表(如 alpn 竖排)忽略
+        if cur is None or ":" not in stripped:
+            continue
+        key, _, val = stripped.partition(":")
+        key, val = key.strip(), val.strip()
+        while stack and indent < stack[-1][0]:
+            stack.pop()
+        if not stack:
+            stack = [(base_indent + 2, cur)]
+        target = stack[-1][1]
+        if not val:  # 嵌套 dict 开始
+            child = {}
+            target[key] = child
+            stack.append((indent + 2, child))
+        else:
+            target[key] = _yaml_scalar(val)
+    return proxies
+
+
+def _clash_proxy_to_link(px):
+    """Clash proxy dict 转分享链接;不支持的类型(vmss 等)返回 ""。"""
+    ptype = str(px.get("type", "")).lower()
+    name = quote(str(px.get("name", "")), safe="")
+    server, port = str(px.get("server", "")), px.get("port")
+    if not server or not port:
+        return ""
+    host = f"[{server}]" if ":" in server and not server.startswith("[") else server
+    params = {}
+
+    def put(k, v):
+        if v not in (None, "", False):
+            params[k] = str(v)
+
+    network = str(px.get("network", "tcp")).lower()
+    if network and network != "tcp":
+        put("type", network)
+    ws = px.get("ws-opts") or {}
+    if isinstance(ws, dict):
+        put("path", ws.get("path"))
+        headers = ws.get("headers") or {}
+        if isinstance(headers, dict):
+            put("host", headers.get("Host") or headers.get("host"))
+    grpc = px.get("grpc-opts") or {}
+    if isinstance(grpc, dict):
+        put("serviceName", grpc.get("grpc-service-name"))
+    if px.get("skip-cert-verify"):
+        put("allowInsecure", "1")
+    alpn = px.get("alpn")
+    if isinstance(alpn, list) and alpn:
+        put("alpn", ",".join(str(a) for a in alpn))
+    put("fp", px.get("client-fingerprint"))
+    query = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items())
+    suffix = (f"?{query}" if query else "") + (f"#{name}" if name else "")
+
+    if ptype == "ss":
+        cred = base64.urlsafe_b64encode(
+            f"{px.get('cipher', '')}:{px.get('password', '')}".encode()
+        ).decode().rstrip("=")
+        if not px.get("cipher") or not px.get("password"):
+            return ""
+        return f"ss://{cred}@{host}:{port}#{name}"
+    if ptype == "vless":
+        if not px.get("uuid"):
+            return ""
+        reality = px.get("reality-opts") or {}
+        if isinstance(reality, dict) and reality.get("public-key"):
+            params.update(security="reality", pbk=str(reality["public-key"]),
+                          sid=str(reality.get("short-id", "")))
+        elif px.get("tls"):
+            params["security"] = "tls"
+        put("sni", px.get("servername") or px.get("sni"))
+        put("flow", px.get("flow"))
+        query = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items() if v)
+        suffix = (f"?{query}" if query else "") + (f"#{name}" if name else "")
+        return f"vless://{px['uuid']}@{host}:{port}{suffix}"
+    if ptype == "trojan":
+        if not px.get("password"):
+            return ""
+        put("sni", px.get("sni") or px.get("servername"))
+        query = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items() if v)
+        suffix = (f"?{query}" if query else "") + (f"#{name}" if name else "")
+        return f"trojan://{quote(str(px['password']), safe='')}@{host}:{port}{suffix}"
+    if ptype in ("hysteria2", "hy2"):
+        password = px.get("password") or px.get("auth")
+        if not password:
+            return ""
+        put("sni", px.get("sni"))
+        if px.get("obfs"):
+            put("obfs", px.get("obfs"))
+            put("obfs-password", px.get("obfs-password"))
+        put("mport", px.get("ports"))
+        query = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items() if v)
+        suffix = (f"?{query}" if query else "") + (f"#{name}" if name else "")
+        return f"hysteria2://{quote(str(password), safe='')}@{host}:{port}{suffix}"
+    return ""
+
+
+def parse_subscription_text(text):
+    """解析订阅内容,返回 (有效链接列表, 跳过条数)。
+    支持:明文链接逐行 / 整体 base64 编码的链接列表 / Clash YAML。"""
+    text = (text or "").strip()
+    if not text:
+        return [], 0
+    links = _links_from_text(text)
+    if not links and "proxies" in text:
+        skipped = 0
+        for px in _parse_clash_proxies(text):
+            link = _clash_proxy_to_link(px)
+            if link:
+                links.append(link)
+            else:
+                skipped += 1
+        valid, bad = _valid_links(links)
+        return valid, skipped + bad
+    if not links:
+        compact = re.sub(r"\s+", "", text)
+        try:
+            decoded = _b64decode_text(compact)
+            links = _links_from_text(decoded)
+        except Exception:
+            links = []
+    return _valid_links(links)
+
+
+def _valid_links(links):
+    valid, bad, seen = [], 0, set()
+    for link in links:
+        if link in seen:
+            continue
+        seen.add(link)
+        try:
+            parse_node_link(link)
+            valid.append(link)
+        except ValueError:
+            bad += 1
+    return valid, bad
+
+
+def fetch_subscription(url, timeout=20):
+    """拉订阅:只 GET 用户填的地址,带常见客户端 UA(很多面板按 UA
+    返回 base64 链接列表);直连不通试本机 2080/7890 代理(同核心下载)。"""
+    if not re.match(r"^https?://", url or ""):
+        raise ValueError("订阅地址要以 http:// 或 https:// 开头")
+    routes = [None, "http://127.0.0.1:2080", "http://127.0.0.1:7890"]
+    errors = []
+    for route in routes:
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler(
+                    {"http": route, "https": route} if route else {}))
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "v2rayN/6.0 xiaojia-profile-browser",
+                "Accept": "*/*"})
+            with opener.open(req, timeout=timeout) as r:
+                data = r.read(4 * 1024 * 1024)
+            return data.decode("utf-8", "replace")
+        except Exception as e:
+            errors.append(f"{'直连' if route is None else route}:{e}")
+    raise RuntimeError("订阅拉取失败," + "; ".join(errors))
+
+
+def refresh_subscription(store, profile, fetch_fn=None):
+    """刷新环境订阅:订阅节点整表替换,手动节点保留;当前节点按
+    备注名+服务器+协议匹配保留(保 id 与测速结果),匹配不到且原来用
+    的是订阅节点则回落订阅第一个。返回 (订阅节点数, 跳过条数)。"""
+    migrate_profile_nodes(profile)
+    url = str(profile.get("subscription_url", "")).strip()
+    if not url:
+        raise ValueError("这个环境还没填订阅地址")
+    text = (fetch_fn or fetch_subscription)(url)
+    links, skipped = parse_subscription_text(text)
+    if not links:
+        raise RuntimeError("订阅里没解析到可用节点"
+                           "(只支持 vless/trojan/ss/hysteria2 链接、"
+                           "base64 列表或 Clash YAML)")
+    old_sub = [n for n in profile["nodes"] if n.get("source") == "subscription"]
+    manual = [n for n in profile["nodes"] if n.get("source") != "subscription"]
+    act = active_node(profile)
+    act_was_sub = bool(act and act.get("source") == "subscription")
+
+    def match_key(link):
+        try:
+            node = parse_node_link(link)
+            return (node["name"], node["server"], node["protocol"])
+        except ValueError:
+            return None
+
+    old_by_key = {}
+    for n in old_sub:
+        key = match_key(n["link"])
+        if key:
+            old_by_key.setdefault(key, n)
+    new_sub = []
+    for link in links:
+        entry = _node_entry(link, source="subscription")
+        old = old_by_key.get(match_key(link))
+        if old:  # 同一节点:保 id 与上次测速,界面不闪烁
+            entry["id"] = old["id"]
+            if old.get("last_test"):
+                entry["last_test"] = old["last_test"]
+        new_sub.append(entry)
+    profile["nodes"] = new_sub + manual
+    if act_was_sub:
+        kept = next((n for n in new_sub if n["id"] == act["id"]), None)
+        profile["active_node_id"] = (kept or new_sub[0])["id"]
+    elif not act or act["id"] not in [n["id"] for n in profile["nodes"]]:
+        profile["active_node_id"] = profile["nodes"][0]["id"]
+    profile["proxy_mode"] = "node"
+    profile["subscription_updated_at"] = int(time.time())
+    _sync_node_fields(profile)
+    save_store(store)
+    return len(new_sub), skipped
 
 
 def _truthy(v):
@@ -1050,6 +1369,12 @@ def launch_profile(store, profile):
     entry = {"core_proc": None, "core_port": None, "core_config": None, "core_log": None}
     migrate_profile_nodes(profile)
     mode = proxy_mode_of(profile)
+    if mode == "node" and profile.get("auto_switch"):
+        # 启动自动选可用节点(当前通就不动;全不通保持当前,不拦启动)
+        try:
+            auto_pick_node(store, profile)
+        except Exception:
+            pass
     effective_proxy = profile.get("proxy", "") if mode == "manual" else ""
     act = active_node(profile)
     if mode == "node" and act:
@@ -1072,8 +1397,12 @@ def launch_profile(store, profile):
         _stop_core(entry)
         raise RuntimeError(f"浏览器启动失败:{e}")
     stop_event = threading.Event()
-    entry.update(proc=proc, debug_port=debug_port, stop_event=stop_event)
+    entry.update(proc=proc, debug_port=debug_port, stop_event=stop_event,
+                 auto_paused=False)
     _running[profile["id"]] = entry
+    if mode == "node" and profile.get("auto_switch"):
+        threading.Thread(target=watch_auto_switch,
+                         args=(profile["id"], stop_event), daemon=True).start()
     # 标题前缀 + 颜色色条:常驻监听新标签页自动注入
     threading.Thread(
         target=watch_title_marker,
@@ -1201,10 +1530,12 @@ def test_node(store, profile, node_id="", timeout=6):
     return result
 
 
-def switch_node(store, profile, node_id):
-    """手动切换环境当前节点。未运行:下次启动生效。运行中且核心在跑:
-    同一本地端口重启核心换上游,浏览器窗口不用关,新连接走新节点。
-    新节点核心起不来则回滚旧节点并报错。返回 (live, message)。"""
+def switch_node(store, profile, node_id, reason="", manual=True, force=False):
+    """切换环境当前节点(手动/自动共用)。未运行:下次启动生效。运行中
+    且核心在跑:同一本地端口重启核心换上游,浏览器窗口不用关,新连接
+    走新节点。新节点核心起不来则回滚旧节点并报错。返回 (live, message)。
+    手动切换且开了自动切换:本次运行暂停自动(重启环境后恢复),
+    免得刚手动选好就被健康检查切走。"""
     migrate_profile_nodes(profile)
     target = next((n for n in profile["nodes"] if n["id"] == node_id), None)
     if not target:
@@ -1212,15 +1543,28 @@ def switch_node(store, profile, node_id):
     old = active_node(profile)
     entry = _running.get(profile["id"])
     running = bool(entry and entry["proc"].poll() is None)
+
+    def record():
+        profile["last_switch"] = {
+            "at": int(time.time()),
+            "from_name": (old.get("name") or old.get("protocol")) if old else "",
+            "to_name": target.get("name") or target.get("protocol"),
+            "reason": reason or ("手动切换" if manual else "自动切换")}
+        if manual and running and profile.get("auto_switch"):
+            entry["auto_paused"] = True
+
     if not running or not entry.get("core_proc"):
         profile["active_node_id"] = target["id"]
         profile["proxy_mode"] = "node"
+        record()
         _sync_node_fields(profile)
         save_store(store)
         if running:
             return False, "已切换,重启这个环境窗口后生效(当前窗口启动时没走节点)"
         return False, f"已切换到「{target.get('name') or target.get('protocol')}」,下次启动生效"
-    if old and old["id"] == target["id"]:
+    if old and old["id"] == target["id"] and not force:
+        if manual and profile.get("auto_switch"):
+            entry["auto_paused"] = True
         return True, "已经是这个节点了"
     port = entry["core_port"]
     _stop_core(entry)
@@ -1234,6 +1578,7 @@ def switch_node(store, profile, node_id):
             entry.update(core_proc=proc, core_config=config_file, core_log=log_fh)
             profile["active_node_id"] = target["id"]
             profile["proxy_mode"] = "node"
+            record()
             _sync_node_fields(profile)
             save_store(store)
             return True, f"已切换到「{target.get('name') or target.get('protocol')}」,新连接走新节点"
@@ -1250,6 +1595,105 @@ def switch_node(store, profile, node_id):
         except (RuntimeError, ValueError):
             pass
     raise RuntimeError(f"切换失败,已保持原节点:{last_err}")
+
+
+def _node_order_from_active(profile):
+    """从当前节点开始的轮转顺序(当前 -> 后面的 -> 前面的)。"""
+    nodes = profile.get("nodes") or []
+    act = active_node(profile)
+    if not act:
+        return list(nodes)
+    idx = next((i for i, n in enumerate(nodes) if n["id"] == act["id"]), 0)
+    return nodes[idx:] + nodes[:idx]
+
+
+def auto_pick_node(store, profile, reason_prefix="启动自动选节点"):
+    """自动切换·启动时:从当前节点开始逐个测速,选第一个可用的;
+    当前可用就不动。全部不可用则保持当前(不拦启动)。返回选中的节点。"""
+    migrate_profile_nodes(profile)
+    if proxy_mode_of(profile) != "node" or len(profile["nodes"]) < 2:
+        return active_node(profile)
+    for node in _node_order_from_active(profile):
+        try:
+            result = test_node(store, profile, node["id"], timeout=5)
+        except (RuntimeError, ValueError):
+            continue
+        if result.get("ok"):
+            if node["id"] != active_node(profile)["id"]:
+                switch_node(store, profile, node["id"], manual=False,
+                            reason=f"{reason_prefix}:原节点不通,切到可用节点")
+            return node
+    return active_node(profile)
+
+
+def health_check_once(store, profile):
+    """自动切换·运行中健康检查一轮:当前节点测速失败才逐个测后面的,
+    切到第一个可用的(同端口换核心,不用关窗口)。手动选定后本次运行
+    暂停自动(auto_paused)。返回是否切换。"""
+    migrate_profile_nodes(profile)
+    entry = _running.get(profile["id"])
+    if not entry or entry["proc"].poll() is not None:
+        return False
+    if not profile.get("auto_switch") or entry.get("auto_paused"):
+        return False
+    if proxy_mode_of(profile) != "node" or len(profile["nodes"]) < 2:
+        return False
+    act = active_node(profile)
+    core_dead = not entry.get("core_proc") or entry["core_proc"].poll() is not None
+    if not core_dead:
+        try:
+            result = test_node(store, profile, act["id"], timeout=5)
+        except (RuntimeError, ValueError):
+            result = {"ok": False}
+        if result.get("ok"):
+            return False
+    for node in _node_order_from_active(profile)[1:]:
+        try:
+            result = test_node(store, profile, node["id"], timeout=5)
+        except (RuntimeError, ValueError):
+            continue
+        if not result.get("ok"):
+            continue
+        try:
+            switch_node(store, profile, node["id"], manual=False,
+                        reason="自动切换:当前节点测速失败,切到可用节点")
+            return True
+        except (RuntimeError, ValueError):
+            continue
+    if core_dead:
+        # 都没测通但核心已死:同节点强制重启核心,至少恢复原状
+        try:
+            switch_node(store, profile, act["id"], manual=False, force=True,
+                        reason="自动切换:核心进程已退出,重启核心")
+        except (RuntimeError, ValueError):
+            pass
+    return False
+
+
+def watch_auto_switch(profile_id, stop_event):
+    """运行中定时健康检查线程:间隔取环境设置(分钟,默认 5)。
+    每轮重新读配置,改间隔/关自动切换下轮生效。"""
+    while not stop_event.wait(10):
+        try:
+            with _lock:
+                store = load_store()
+            profile = next((p for p in store["profiles"]
+                            if p["id"] == profile_id), None)
+            if not profile or not is_running(profile_id):
+                return
+            interval = max(1, int(profile.get("auto_interval_min") or 5)) * 60
+            # 测试可经环境变量缩短间隔(秒)
+            interval = int(os.environ.get("XPB_AUTO_INTERVAL_SEC") or interval)
+            if stop_event.wait(interval):
+                return
+            with _lock:
+                store = load_store()
+            profile = next((p for p in store["profiles"]
+                            if p["id"] == profile_id), None)
+            if profile:
+                health_check_once(store, profile)
+        except Exception:
+            pass  # 健康检查失败不拖垮管理器,下轮再试
 
 
 def stop_profile(profile_id):
@@ -1861,7 +2305,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_store(store)
                 self._send_json({"ok": True})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -1883,6 +2327,20 @@ class Handler(BaseHTTPRequestHandler):
                     result = test_node(store, profile,
                                        str(body.get("node_id", "")))
                     self._send_json({"ok": True, "result": result,
+                                     "profile": public_profile(
+                                         profile, running=is_running(pid))})
+                elif action == "refresh-subscription":
+                    # 可顺带传新订阅地址(先保存再刷新);地址含 token 不回显
+                    new_url = str(body.get("subscription_url", "")).strip()
+                    if new_url:
+                        if not re.match(r"^https?://", new_url):
+                            raise ValueError("订阅地址要以 http:// 或 https:// 开头")
+                        with _lock:
+                            profile["subscription_url"] = new_url
+                            save_store(store)
+                    count, skipped = refresh_subscription(store, profile)
+                    self._send_json({"ok": True, "count": count,
+                                     "skipped": skipped,
                                      "profile": public_profile(
                                          profile, running=is_running(pid))})
                 elif action == "clone":
@@ -2030,11 +2488,22 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label><input type="radio" name="proxy_mode" value="node" onchange="toggleMode()">节点链接</label>
 </div>
 <div id="box_proxy"><label>代理(HTTP / SOCKS5)</label><input id="f_proxy" placeholder="如:socks5://127.0.0.1:1080 或 http://127.0.0.1:7890"></div>
-<div id="box_node"><label>已保存的节点(点选为当前使用,可存多个备用)</label>
+<div id="box_node"><label>订阅地址(可选,填了可一键拉全部节点;含 token 不回显,留空=不改)</label>
+<div style="display:flex;gap:8px"><input id="f_subscription_url" style="flex:1" placeholder="粘贴订阅链接 https://…">
+<button type="button" class="btn-ghost" id="btnRefreshSub" onclick="refreshSubForm()">刷新订阅</button></div>
+<p class="hint" id="subHint"></p>
+<label style="display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink)">
+<input type="checkbox" id="f_clear_subscription" style="width:auto">清除已保存的订阅地址(已拉的节点保留)</label>
+<label>已保存的节点(点选为当前使用,可存多个备用;订阅节点刷新时整表更新,手动添加的保留)</label>
 <div class="nodelist" id="nodeList"></div>
 <label>添加节点链接(vless / trojan / ss / hysteria2,一行一个可粘多条)</label>
 <textarea id="f_node_link" placeholder="粘贴 vless://… 之类的分享链接,一行一个;启动时自动起本地核心转换"></textarea>
-<p class="hint" id="nodeHint"></p></div>
+<p class="hint" id="nodeHint"></p>
+<label style="display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink)">
+<input type="checkbox" id="f_auto_switch" style="width:auto">自动切换:启动时选可用节点,运行中当前节点失效自动切下一个</label>
+<label>自动检查间隔(分钟,1-120)</label>
+<input id="f_auto_interval_min" type="number" min="1" max="120" value="5" style="max-width:160px">
+<p class="hint">手动切换后本次运行暂停自动切换,重启环境后恢复。</p></div>
 <div class="row"><div><label>语言</label><input id="f_lang" placeholder="如:en-US / zh-CN"></div>
 <div><label>时区</label><input id="f_timezone" placeholder="如:America/New_York"></div></div>
 <label>User-Agent(可空,空=默认)</label><input id="f_user_agent" placeholder="留空用浏览器默认 UA">
@@ -2096,6 +2565,9 @@ async function load(){
       ${p.has_node?`<span class="tag">节点 ${esc(p.node_protocol)}${p.node_name?' · '+esc(p.node_name):''}${(p.nodes||[]).length>1?` (共${p.nodes.length}个)`:''}</span>`
         :(p.proxy_mode==='manual'&&p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
       ${p.lang?`<span class="tag">${esc(p.lang)}</span>`:''}${p.timezone?`<span class="tag">${esc(p.timezone)}</span>`:''}
+      ${p.has_subscription?`<span class="tag">订阅 ${p.subscription_node_count} 节点${p.subscription_host?' · '+esc(p.subscription_host):''}</span>`:''}
+      ${p.auto_switch?`<span class="tag">自动切换${p.auto_paused?'(已暂停,重启恢复)':''}</span>`:''}
+      ${p.last_switch?`<div>上次切换:${esc(p.last_switch.from_name||'—')} → ${esc(p.last_switch.to_name||'—')}(${esc(p.last_switch.reason||'')})</div>`:''}
       ${p.note?`<div>${esc(p.note)}</div>`:''}
     </div>
     ${(p.nodes||[]).length>1?`<select class="nodesel" onchange="switchNode('${p.id}',this.value)" title="切换当前节点${p.running?'(运行中立即生效,不用关窗口)':''}">
@@ -2107,6 +2579,7 @@ async function load(){
       ${p.running?`<button class="btn" onclick="act('${p.id}','stop')">关闭窗口</button>`
                  :`<button class="btn" onclick="act('${p.id}','launch')">启动</button>`}
       ${(p.nodes||[]).length?`<button class="btn-ghost" onclick="testNode('${p.id}',this)">测速</button>`:''}
+      ${p.has_subscription?`<button class="btn-ghost" onclick="refreshSub('${p.id}',this)">刷新订阅</button>`:''}
       <button class="btn-ghost" onclick="cloneProfile('${p.id}')">复制</button>
       <button class="btn-ghost" onclick="openForm('${p.id}')">编辑</button>
       <button class="btn-ghost" onclick="del('${p.id}')">删除</button>
@@ -2139,6 +2612,23 @@ async function testNode(id,btn){
               :'不通 ✘ '+(r.error||''));
   }catch(e){toast(e.message)}
   load()}
+async function refreshSub(id,btn){
+  if(btn){btn.disabled=true;btn.textContent='刷新中…'}
+  try{const d=await api(`/api/profiles/${id}/refresh-subscription`,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'});
+    toast(`订阅已刷新:${d.count} 个节点`+(d.skipped?`,跳过 ${d.skipped} 条不支持的`:''))}catch(e){toast(e.message)}
+  load()}
+async function refreshSubForm(){
+  const id=$('f_id').value;
+  if(!id){toast('先保存环境,再点刷新订阅');return}
+  const btn=$('btnRefreshSub');btn.disabled=true;btn.textContent='刷新中…';
+  try{const d=await api(`/api/profiles/${id}/refresh-subscription`,{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({subscription_url:$('f_subscription_url').value.trim()})});
+    $('f_subscription_url').value='';
+    toast(`订阅已刷新:${d.count} 个节点`+(d.skipped?`,跳过 ${d.skipped} 条`:''));dlg.close();load()}
+  catch(e){toast(e.message)}
+  btn.disabled=false;btn.textContent='刷新订阅'}
 async function cloneProfile(id){
   const p=profiles.find(x=>x.id===id);
   const copyData=confirm(`复制环境「${p.name}」\n\n确定 = 连登录态一起复制(新环境打开就是已登录)\n取消 = 全新环境(只复制配置和节点,登录态空白)`);
@@ -2184,7 +2674,7 @@ function renderNodeList(){
   box.innerHTML=rows.length?rows.map(n=>`<div class="noderow ${n.active?'cur':''}">
     <input type="radio" name="f_active_node" value="${esc(n.id)}" ${n.active?'checked':''}
       onchange="formNodes.forEach(x=>x.active=x.id==='${esc(n.id)}');renderNodeList()">
-    <span class="grow">${esc(n.protocol)}${n.name?' · '+esc(n.name):''}${n.active?' <span class="tag">当前</span>':''}</span>
+    <span class="grow">${esc(n.protocol)}${n.name?' · '+esc(n.name):''}${n.source==='subscription'?' <span class="tag">订阅</span>':''}${n.active?' <span class="tag">当前</span>':''}</span>
     <button type="button" onclick="removeNodeIds.add('${esc(n.id)}');renderNodeList()">删除</button>
   </div>`).join(''):'<p class="hint">还没有节点,在下面粘贴添加</p>';
   $('nodeHint').textContent=rows.length
@@ -2198,6 +2688,14 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   for(const k of['id','name','group','start_url','proxy','lang','timezone','user_agent','note'])
     $('f_'+k).value=p[k]||'';
   $('f_node_link').value='';  // 链接含密钥不回填,只用于新增
+  $('f_subscription_url').value='';  // 订阅含 token 不回填,留空=不改
+  $('f_clear_subscription').checked=false;
+  $('subHint').textContent=p.has_subscription
+    ?`已保存订阅(${p.subscription_host||''},${p.subscription_node_count} 个节点`
+      +(p.subscription_updated_at?`,上次刷新 ${new Date(p.subscription_updated_at*1000).toLocaleString()}`:'')+')'
+    :'还没填订阅;填好保存后点「刷新订阅」拉节点';
+  $('f_auto_switch').checked=!!p.auto_switch;
+  $('f_auto_interval_min').value=p.auto_interval_min||5;
   removeNodeIds=new Set();
   formNodes=(p.nodes||[]).map(n=>({...n}));
   renderNodeList();
@@ -2212,6 +2710,10 @@ async function saveProfile(e){e.preventDefault();
   body.color=document.querySelector('input[name=f_color]:checked').value;
   body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
   body.node_links=$('f_node_link').value;
+  body.subscription_url=$('f_subscription_url').value.trim();
+  body.clear_subscription=$('f_clear_subscription').checked;
+  body.auto_switch=$('f_auto_switch').checked;
+  body.auto_interval_min=parseInt($('f_auto_interval_min').value||'5',10);
   body.remove_node_ids=[...removeNodeIds];
   const actNode=formNodes.find(n=>n.active&&!removeNodeIds.has(n.id));
   if(actNode)body.active_node_id=actNode.id;
