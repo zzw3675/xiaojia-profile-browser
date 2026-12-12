@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.10"
+VERSION = "0.6.11"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -211,12 +211,24 @@ def route_mode_of(store, profile=None):
 # 设置里可开关(默认开)、可改检测页地址;卡片「验IP」随时手动验。
 # 配置键沿用 first_open_ip_check,旧配置升级不用迁移。
 DEFAULT_IP_CHECK_URL = "https://ip.sb"
-DEFAULT_IP_CHECK_URL2 = "https://ipinfo.io"
+# 第二页用 ipinfo.io/json:浏览器打开直接显示出口 IP/城市/地区/国家;
+# ipinfo.io 首页是产品页,不显示出口 IP(v0.6.11 修)。
+DEFAULT_IP_CHECK_URL2 = "https://ipinfo.io/json"
+_OLD_IP_CHECK_URL2 = {"ipinfo.io", "ipinfo.io/",
+                      "http://ipinfo.io", "http://ipinfo.io/",
+                      "https://ipinfo.io", "https://ipinfo.io/"}
+
+
+def migrate_ip_check_url2(url):
+    """旧默认第二检测页(ipinfo.io 首页)自动迁移到 /json;
+    用户自填的其他地址原样保留。"""
+    text = str(url or "").strip()
+    return DEFAULT_IP_CHECK_URL2 if text.lower() in _OLD_IP_CHECK_URL2 else text
 
 
 def ip_check_settings(store):
     """(是否开启, [检测页地址1, 地址2])。旧配置无字段默认开、
-    默认 ip.sb + ipinfo.io 两个标签页;某个地址存空串则只开另一个,
+    默认 ip.sb + ipinfo.io/json 两个标签页;某个地址存空串则只开另一个,
     两个都空回落默认第一个。"""
     store = store or {}
     enabled = store.get("first_open_ip_check", True)
@@ -227,6 +239,8 @@ def ip_check_settings(store):
             urls.append(default)
             continue
         url = str(store.get(key, "") or "").strip()
+        if key == "ip_check_url2":
+            url = migrate_ip_check_url2(url)
         if url and "://" not in url:
             url = "https://" + url
         if url:
@@ -5190,8 +5204,9 @@ class Handler(BaseHTTPRequestHandler):
                                  ip_check_settings(store)[0],
                              "ip_check_url": store.get(
                                  "ip_check_url", DEFAULT_IP_CHECK_URL),
-                             "ip_check_url2": store.get(
-                                 "ip_check_url2", DEFAULT_IP_CHECK_URL2),
+                             "ip_check_url2": migrate_ip_check_url2(
+                                 store.get("ip_check_url2",
+                                           DEFAULT_IP_CHECK_URL2)),
                              "custom_direct_domains":
                                  store.get("custom_direct_domains") or [],
                              "custom_proxy_domains":
@@ -5852,7 +5867,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>IP 检测页地址 1</label>
 <input id="s_ip_check_url" placeholder="https://ip.sb">
 <label>IP 检测页地址 2</label>
-<input id="s_ip_check_url2" placeholder="https://ipinfo.io">
+<input id="s_ip_check_url2" placeholder="https://ipinfo.io/json">
 <p class="hint">每次启动两个检测页两个标签页都打开,互相印证出口 IP;某个地址留空则只开另一个。新旧环境都一样。手动点开某个网站、密码导入页不拦截;卡片「验IP」随时手动验,运行中在窗口新开两个标签。</p>
 <div class="sect">快捷方式</div>
 <button type="button" class="btn-ghost" onclick="installShortcut()">加到开始菜单和桌面</button>
@@ -5964,7 +5979,7 @@ async function load(){
     $('s_custom_proxy').value=(d.custom_proxy_domains||[]).join('\n');
     $('s_first_open_ip_check').checked=d.first_open_ip_check!==false;
     $('s_ip_check_url').value=d.ip_check_url??'https://ip.sb';
-    $('s_ip_check_url2').value=d.ip_check_url2??'https://ipinfo.io';
+    $('s_ip_check_url2').value=d.ip_check_url2??'https://ipinfo.io/json';
   }
   $('rulesetInfo').textContent='规则集:'+(d.rulesets||[]).map(r=>r.name
     +(r.available?` ✔(${r.source==='cache'?'已更新':'包内离线版'}`

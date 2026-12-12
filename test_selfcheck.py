@@ -167,13 +167,21 @@ def unit_tests():
     assert _fp2["fingerprint_seed"] == _fp["fingerprint_seed"], "种子应保持不变"
     # ---- v0.6.8/v0.6.10 启动验 IP:每次启动只开检测页,不开起始网址
     assert app.ip_check_settings({}) == (
-        True, ["https://ip.sb", "https://ipinfo.io"])
+        True, ["https://ip.sb", "https://ipinfo.io/json"])
     assert app.ip_check_settings(
         {"first_open_ip_check": False, "ip_check_url": "ip.example.com",
          "ip_check_url2": ""}
     ) == (False, ["https://ip.example.com"])
     assert app.ip_check_settings(
         {"ip_check_url": "", "ip_check_url2": ""})[1] == ["https://ip.sb"]
+    # v0.6.11:旧默认 ipinfo.io 首页自动迁移到 /json,自填地址不迁移
+    for _old in ("https://ipinfo.io", "https://ipinfo.io/",
+                 "http://ipinfo.io", "ipinfo.io"):
+        assert app.ip_check_settings(
+            {"ip_check_url2": _old})[1][1] == "https://ipinfo.io/json", _old
+    assert app.migrate_ip_check_url2(
+        "https://ipinfo.io/8.8.8.8") == "https://ipinfo.io/8.8.8.8"
+    assert app.migrate_ip_check_url2("") == ""
     assert app.sanitize_ip_check_url("") == "https://ip.sb"
     assert app.sanitize_ip_check_url("example.com/ip") == "https://example.com/ip"
     try:
@@ -256,10 +264,10 @@ def unit_tests():
 
         _store = {"profiles": [_new]}
         _cmd = _launch(_store, _new)
-        assert "https://ip.sb" in _cmd and "https://ipinfo.io" in _cmd, _cmd
+        assert "https://ip.sb" in _cmd and "https://ipinfo.io/json" in _cmd, _cmd
         assert not any("hark.com" in c for c in _cmd), _cmd
         _cmd = _launch(_store, _new)  # v0.6.10:第二次启动照样先验 IP
-        assert "https://ip.sb" in _cmd and "https://ipinfo.io" in _cmd, _cmd
+        assert "https://ip.sb" in _cmd and "https://ipinfo.io/json" in _cmd, _cmd
         assert not any("hark.com" in c for c in _cmd), _cmd
         # 已有/老环境(无标记)每次启动也先验 IP,不开起始网址
         _legacy = {"id": "legacy1", "name": "老", "start_url": "hark.com",
@@ -1377,7 +1385,7 @@ def main():
                        "https://ip.sb"]:
             assert needle in args, f"命令缺 {needle}: {args}"
         # v0.6.10:每次启动只开两个 IP 检测页,不开起始网址
-        assert "https://ipinfo.io" in args, args
+        assert "https://ipinfo.io/json" in args, args
         assert "https://example.com" not in args, args
         listing = call("GET", "/api/profiles")["profiles"]
         assert listing[0]["running"] is True, "运行状态不对"
@@ -1389,7 +1397,7 @@ def main():
         call("POST", f"/api/profiles/{p['id']}/launch", {})
         time.sleep(0.5)
         args = (tmp / "args.txt").read_text()
-        assert "https://ip.sb" in args and "https://ipinfo.io" in args, args
+        assert "https://ip.sb" in args and "https://ipinfo.io/json" in args, args
         assert "https://example.com" not in args, args
         call("POST", f"/api/profiles/{p['id']}/stop", {})
         time.sleep(0.5)
@@ -1398,7 +1406,7 @@ def main():
         assert out["ok"] and out["launched"], out
         time.sleep(0.5)
         args = (tmp / "args.txt").read_text()
-        assert "https://ip.sb" in args and "https://ipinfo.io" in args, args
+        assert "https://ip.sb" in args and "https://ipinfo.io/json" in args, args
         assert "https://example.com" not in args, args
         call("POST", f"/api/profiles/{p['id']}/stop", {})
         time.sleep(0.5)
@@ -1565,7 +1573,7 @@ def main():
         _lst = call("GET", "/api/profiles")
         assert _lst["first_open_ip_check"] is True, _lst
         assert _lst["ip_check_url"] == "https://ip.sb", _lst
-        assert _lst["ip_check_url2"] == "https://ipinfo.io", _lst
+        assert _lst["ip_check_url2"] == "https://ipinfo.io/json", _lst
         call("POST", "/api/settings", {"first_open_ip_check": False,
              "ip_check_url": "example.com/ip",
              "ip_check_url2": "example.org/ip"})
@@ -1581,7 +1589,7 @@ def main():
             assert "400" in str(e), e
         call("POST", "/api/settings", {"first_open_ip_check": True,
              "ip_check_url": "https://ip.sb",
-             "ip_check_url2": "https://ipinfo.io"})
+             "ip_check_url2": "https://ipinfo.io/json"})
         call("POST", f"/api/profiles/{np['id']}/stop", {})
         time.sleep(0.5)
         # ---- v0.5.2 多网站+账号:保存/卡片数据/点开网站/外部关窗
@@ -1749,10 +1757,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.10"
+        assert call("GET", "/api/health")["version"] == "0.6.11"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.10" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.11" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
