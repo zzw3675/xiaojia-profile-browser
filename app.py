@@ -15,15 +15,18 @@ sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
 - 不联网上报、无遥测、无自动更新;联网动作只有用户主动触发的:
   设置里点「一键下载核心」(从 sing-box 官方 GitHub 下载并校验 SHA256)、
   点「刷新订阅」(只 GET 用户自己填的订阅地址)、节点测速/自动切换
-  健康检查(经节点请求测速端点)
+  健康检查(经节点请求测速端点);定时自动刷新订阅(v0.5.0,用户在
+  环境里设了间隔才开,同样只 GET 用户填的订阅地址)
 - 配置只存本地 JSON(data/profiles.json)
 
 只用 Python 标准库,免装依赖。Python 3.9+ 即可。
 """
 import base64
+import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -45,7 +48,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -264,6 +267,15 @@ def sanitize_profile(raw, existing=None):
     p["user_agent"] = str(raw.get("user_agent", p.get("user_agent", ""))).strip()
     p["note"] = str(raw.get("note", p.get("note", ""))).strip()[:200]
     p["group"] = str(raw.get("group", p.get("group", ""))).strip()[:40]
+    # 账号备注(v0.5.0):只记账号邮箱/用户名方便找号,明确不存密码
+    p["account"] = str(raw.get("account", p.get("account", ""))).strip()[:120]
+    # 快捷键(v0.5.0):Ctrl+Alt+数字(1-9),空=不绑;唯一性在保存接口里处理
+    if "hotkey" in raw:
+        hk = str(raw.get("hotkey", "")).strip()
+        if hk and hk not in "123456789":
+            raise ValueError("快捷键只能选 Ctrl+Alt+1 到 Ctrl+Alt+9")
+        p["hotkey"] = hk
+    p.setdefault("hotkey", "")
     if "color" in raw:
         p["color"] = valid_color(raw.get("color"))
     p.setdefault("proxy", "")
@@ -279,6 +291,18 @@ def sanitize_profile(raw, existing=None):
         p["subscription_url"] = sub_url
     p.setdefault("subscription_url", "")
     p.setdefault("subscription_updated_at", 0)
+    # 定时自动刷新订阅(v0.5.0):0=关,>0 为间隔小时数(上限一周)
+    if "subscription_auto_hours" in raw:
+        try:
+            p["subscription_auto_hours"] = max(
+                0, min(168, int(raw["subscription_auto_hours"])))
+        except (TypeError, ValueError):
+            raise ValueError("订阅自动刷新间隔要填小时数(0=关)")
+    p.setdefault("subscription_auto_hours", 0)
+    p.setdefault("subscription_last_attempt_at", 0)
+    p.setdefault("subscription_last_result", None)
+    p.setdefault("traffic_total_up", 0)
+    p.setdefault("traffic_total_down", 0)
     if "auto_switch" in raw:
         p["auto_switch"] = bool(raw.get("auto_switch"))
     p.setdefault("auto_switch", False)
@@ -383,6 +407,11 @@ def public_profile(p, running=False):
     entry = _running.get(p.get("id"))
     out["auto_paused"] = bool(running and entry and entry.get("auto_paused"))
     out.setdefault("group", "")
+    out.setdefault("account", "")
+    out["hotkey"] = str(p.get("hotkey", "") or "")
+    out["subscription_auto_hours"] = int(p.get("subscription_auto_hours") or 0)
+    out["subscription_last_result"] = p.get("subscription_last_result") or None
+    out["traffic"] = profile_traffic(p, entry if running else None)
     out["active_node_id"] = act["id"] if act else ""
     out["has_node"] = out["proxy_mode"] == "node" and bool(act)
     out["node_name"] = act.get("name", "") if act else ""
@@ -888,6 +917,10 @@ def refresh_subscription(store, profile, fetch_fn=None):
         profile["active_node_id"] = profile["nodes"][0]["id"]
     profile["proxy_mode"] = "node"
     profile["subscription_updated_at"] = int(time.time())
+    profile["subscription_last_attempt_at"] = profile["subscription_updated_at"]
+    profile["subscription_last_result"] = {
+        "at": profile["subscription_updated_at"], "ok": True,
+        "message": f"{len(new_sub)} 个节点" + (f",跳过 {skipped} 条" if skipped else "")}
     _sync_node_fields(profile)
     save_store(store)
     return len(new_sub), skipped
@@ -1353,6 +1386,16 @@ def is_running(profile_id):
         return True
     # 浏览器自己关了:顺手收掉节点核心与标题监听,别留孤儿进程/线程
     _running.pop(profile_id, None)
+    _close_relay(entry)
+    try:
+        with _lock:
+            _store = load_store()
+            _prof = next((x for x in _store["profiles"]
+                          if x["id"] == profile_id), None)
+            if _prof and sync_entry_traffic(_prof, entry):
+                save_store(_store)
+    except Exception:
+        pass
     if entry.get("stop_event"):
         entry["stop_event"].set()
     _stop_core(entry)
@@ -1383,9 +1426,13 @@ def launch_profile(store, profile):
         except ValueError as e:
             raise RuntimeError(str(e))
         core_proc, core_port, config_file, log_fh = start_core(store, profile, node)
+        relay = SocksRelay(core_port)
+        relay.start()
         entry.update(core_proc=core_proc, core_port=core_port,
-                     core_config=config_file, core_log=log_fh)
-        effective_proxy = f"socks5://127.0.0.1:{core_port}"
+                     core_config=config_file, core_log=log_fh,
+                     relay=relay, traffic_persisted_up=0,
+                     traffic_persisted_down=0)
+        effective_proxy = f"socks5://127.0.0.1:{relay.port}"
     debug_port = alloc_debug_port()
     cmd = build_command(browser, profile, debug_port, effective_proxy)
     kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
@@ -1394,6 +1441,7 @@ def launch_profile(store, profile):
     try:
         proc = subprocess.Popen(cmd, **kwargs)
     except OSError as e:
+        _close_relay(entry)
         _stop_core(entry)
         raise RuntimeError(f"浏览器启动失败:{e}")
     stop_event = threading.Event()
@@ -1567,7 +1615,7 @@ def switch_node(store, profile, node_id, reason="", manual=True, force=False):
             entry["auto_paused"] = True
         return True, "已经是这个节点了"
     port = entry["core_port"]
-    _stop_core(entry)
+    _stop_core(entry)  # 中继不断开,流量计数继续累加
     entry.update(core_proc=None, core_config=None, core_log=None)
     last_err = None
     for attempt in range(3):
@@ -1700,8 +1748,18 @@ def stop_profile(profile_id):
     entry = _running.pop(profile_id, None)
     if not entry:
         return False
+    try:
+        with _lock:
+            _store = load_store()
+            _prof = next((x for x in _store["profiles"]
+                          if x["id"] == profile_id), None)
+            if _prof and sync_entry_traffic(_prof, entry):
+                save_store(_store)
+    except Exception:
+        pass  # 流量落盘失败不挡关闭
     if entry.get("stop_event"):
         entry["stop_event"].set()
+    _close_relay(entry)
     proc, debug_port = entry["proc"], entry["debug_port"]
     if proc.poll() is not None:
         _stop_core(entry)
@@ -1768,6 +1826,9 @@ def clone_profile(store, profile, copy_data=False):
         id_map[old_id] = n["id"]
     if new.get("active_node_id") in id_map:
         new["active_node_id"] = id_map[new["active_node_id"]]
+    new["hotkey"] = ""  # 快捷键唯一,不随复制带走
+    new["traffic_total_up"] = 0
+    new["traffic_total_down"] = 0
     _sync_node_fields(new)
     dest = PROFILES_ROOT / new["id"]
     if copy_data:
@@ -2110,6 +2171,608 @@ def apply_timezone(profile, port):
             continue
 
 
+
+# ---------------------------------------------------------------- 流量统计(v0.5.0)
+# Chrome 与节点核心之间加一层本地 SOCKS5 中继计数(只听 127.0.0.1):
+# 浏览器 -> 中继(计数) -> 核心(sing-box/xray 都行) -> 节点。
+# 实测 sing-box 1.14.9 的 Clash API /connections 累计恒为 0(连接不被
+# 跟踪),所以不用它。手填代理/直连不经中继,界面显示「—」。
+# 本次运行流量 = 中继计数(切换节点核心同端口重启,中继不断、计数续);
+# 累计总流量存 profiles.json,界面轮询与关闭环境时增量落盘,管理器
+# 异常退出最多丢最近几秒的量。重启管理器不清零累计,本次运行重新计。
+
+def _recv_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("连接关闭")
+        data += chunk
+    return data
+
+
+def _socks_addr(sock, atyp):
+    """读 SOCKS 地址段,返回原始字节(不含 atyp)。"""
+    if atyp == 1:
+        return _recv_exact(sock, 4)
+    if atyp == 3:
+        ln = _recv_exact(sock, 1)
+        return ln + _recv_exact(sock, ln[0])
+    if atyp == 4:
+        return _recv_exact(sock, 16)
+    raise ConnectionError("SOCKS 地址类型不支持")
+
+
+class SocksRelay:
+    """本地 SOCKS5 中继:转发到节点核心的 SOCKS 入站并统计上下行字节。
+    支持 CONNECT 与 UDP ASSOCIATE;只听 127.0.0.1。"""
+
+    def __init__(self, target_port):
+        self.target_port = target_port
+        self.up = 0
+        self.down = 0
+        self._lock = threading.Lock()
+        self._sockets = set()
+        self._closed = False
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(128)
+        self.port = self.server.getsockname()[1]
+
+    def start(self):
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def counters(self):
+        with self._lock:
+            return self.up, self.down
+
+    def _add(self, up=0, down=0):
+        with self._lock:
+            self.up += up
+            self.down += down
+
+    def _track(self, sock):
+        with self._lock:
+            self._sockets.add(sock)
+        return sock
+
+    def _untrack(self, sock):
+        with self._lock:
+            self._sockets.discard(sock)
+
+    def close(self):
+        self._closed = True
+        try:
+            self.server.close()
+        except OSError:
+            pass
+        with self._lock:
+            socks = list(self._sockets)
+        for sock in socks:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self):
+        while not self._closed:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(client,),
+                             daemon=True).start()
+
+    def _upstream(self):
+        up = socket.create_connection(("127.0.0.1", self.target_port),
+                                      timeout=10)
+        up.settimeout(None)
+        self._track(up)
+        up.sendall(b"\x05\x01\x00")
+        if _recv_exact(up, 2) != b"\x05\x00":
+            raise ConnectionError("核心 SOCKS 握手失败")
+        return up
+
+    def _handle(self, client):
+        self._track(client)
+        upstream = None
+        try:
+            client.settimeout(30)
+            head = _recv_exact(client, 2)
+            if head[0] != 5:
+                return
+            _recv_exact(client, head[1])  # methods
+            client.sendall(b"\x05\x00")
+            req = _recv_exact(client, 4)
+            cmd, atyp = req[1], req[3]
+            addr = _socks_addr(client, atyp)
+            port_b = _recv_exact(client, 2)
+            client.settimeout(None)
+            if cmd == 1:  # CONNECT
+                upstream = self._upstream()
+                upstream.sendall(b"\x05\x01\x00" + bytes([atyp]) + addr + port_b)
+                reply = _recv_exact(upstream, 4)
+                bind = _socks_addr(upstream, reply[3]) + _recv_exact(upstream, 2)
+                client.sendall(reply + bind)
+                if reply[1] != 0:
+                    return
+                self._pump_both(client, upstream)
+            elif cmd == 3:  # UDP ASSOCIATE
+                self._udp_associate(client)
+            else:
+                client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+        except (OSError, ConnectionError):
+            pass
+        finally:
+            self._untrack(client)
+            try:
+                client.close()
+            except OSError:
+                pass
+            if upstream is not None:
+                self._untrack(upstream)
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+
+    def _pump(self, src, dst, is_up):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                if is_up:
+                    self._add(up=len(data))
+                else:
+                    self._add(down=len(data))
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _pump_both(self, client, upstream):
+        t = threading.Thread(target=self._pump, args=(client, upstream, True),
+                             daemon=True)
+        t.start()
+        self._pump(upstream, client, False)
+        try:
+            client.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+        t.join(timeout=3)
+
+    def _udp_associate(self, client):
+        upstream = self._upstream()
+        try:
+            upstream.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+            reply = _recv_exact(upstream, 4)
+            if reply[1] != 0:
+                client.sendall(reply + b"\x00\x00\x00\x00\x00\x00"
+                               if reply[3] == 1 else reply)
+                return
+            bind_addr = _socks_addr(upstream, reply[3])
+            bind_port = struct.unpack(">H", _recv_exact(upstream, 2))[0]
+            if reply[3] == 1:
+                core_udp = (socket.inet_ntoa(bind_addr), bind_port)
+            elif reply[3] == 3:
+                core_udp = (bind_addr[1:].decode(), bind_port)
+            else:
+                core_udp = ("127.0.0.1", bind_port)
+            if core_udp[0] in ("0.0.0.0", ""):
+                core_udp = ("127.0.0.1", bind_port)
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind(("127.0.0.1", 0))
+            self._track(udp)
+            local_port = udp.getsockname()[1]
+            client.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01"
+                           + struct.pack(">H", local_port))
+            state = {"client_addr": None, "done": False}
+
+            def forward():
+                udp.settimeout(1)
+                while not state["done"] and not self._closed:
+                    try:
+                        data, addr = udp.recvfrom(65535)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
+                    if addr == core_udp:
+                        if state["client_addr"]:
+                            self._add(down=len(data))
+                            try:
+                                udp.sendto(data, state["client_addr"])
+                            except OSError:
+                                pass
+                    else:
+                        state["client_addr"] = addr
+                        self._add(up=len(data))
+                        try:
+                            udp.sendto(data, core_udp)
+                        except OSError:
+                            pass
+            threading.Thread(target=forward, daemon=True).start()
+            # TCP 控制连接断开即结束 UDP 关联
+            try:
+                while client.recv(4096):
+                    pass
+            except OSError:
+                pass
+            state["done"] = True
+            self._untrack(udp)
+            udp.close()
+        finally:
+            self._untrack(upstream)
+            try:
+                upstream.close()
+            except OSError:
+                pass
+
+
+def _close_relay(entry):
+    relay = entry.pop("relay", None) if entry else None
+    if relay:
+        # 先把最终计数留在 entry,关后 session_traffic 还能读
+        entry["relay_final"] = relay.counters()
+        relay.close()
+
+
+def session_traffic(entry):
+    """本次运行 (上行, 下行);无中继(直连/手填代理)返回 None。"""
+    if not entry:
+        return None
+    relay = entry.get("relay")
+    if relay:
+        return relay.counters()
+    if entry.get("relay_final"):
+        return entry["relay_final"]
+    return None
+
+
+def sync_entry_traffic(profile, entry):
+    """把本次运行新增量增量加进累计总流量,返回是否改动(调用方落盘)。"""
+    sess = session_traffic(entry)
+    if sess is None:
+        return False
+    dup = sess[0] - entry.get("traffic_persisted_up", 0)
+    ddown = sess[1] - entry.get("traffic_persisted_down", 0)
+    if dup <= 0 and ddown <= 0:
+        return False
+    profile["traffic_total_up"] = int(profile.get("traffic_total_up") or 0) + max(dup, 0)
+    profile["traffic_total_down"] = int(profile.get("traffic_total_down") or 0) + max(ddown, 0)
+    entry["traffic_persisted_up"] = sess[0]
+    entry["traffic_persisted_down"] = sess[1]
+    return True
+
+
+def profile_traffic(profile, entry):
+    sess = session_traffic(entry) if entry else None
+    total_up = int(profile.get("traffic_total_up") or 0)
+    total_down = int(profile.get("traffic_total_down") or 0)
+    if sess:  # 累计显示含本次尚未落盘的增量
+        total_up += max(sess[0] - entry.get("traffic_persisted_up", 0), 0)
+        total_down += max(sess[1] - entry.get("traffic_persisted_down", 0), 0)
+    return {"available": sess is not None,
+            "session_up": sess[0] if sess else 0,
+            "session_down": sess[1] if sess else 0,
+            "total_up": total_up, "total_down": total_down}
+
+
+def format_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+# ---------------------------------------------------------------- 定时刷新订阅(v0.5.0)
+
+def subscription_refresh_due(profile, now=None):
+    """设了自动刷新间隔、有订阅地址、距上次尝试已到间隔才到期。
+    按上次尝试时间算(失败也等满间隔再试,不打扰、不 hammer 服务商)。"""
+    hours = int(profile.get("subscription_auto_hours") or 0)
+    if hours <= 0 or not str(profile.get("subscription_url", "")).strip():
+        return False
+    now = int(now or time.time())
+    last = max(int(profile.get("subscription_last_attempt_at") or 0),
+               int(profile.get("subscription_updated_at") or 0))
+    return now - last >= hours * 3600
+
+
+def refresh_subscription_recorded(store, profile, fetch_fn=None):
+    """刷新并记录结果(成功/失败都记时间与原因,界面可见)。失败抛原异常。
+    运行中且当前节点链接被订阅更新换掉时,同端口重启核心立即生效。"""
+    old_act = active_node(profile)
+    old_link = old_act["link"] if old_act else ""
+    try:
+        count, skipped = refresh_subscription(store, profile, fetch_fn)
+    except Exception as e:
+        profile["subscription_last_attempt_at"] = int(time.time())
+        profile["subscription_last_result"] = {
+            "at": profile["subscription_last_attempt_at"], "ok": False,
+            "message": str(e)[:160]}
+        try:
+            save_store(store)
+        except Exception:
+            pass
+        raise
+    act = active_node(profile)
+    entry = _running.get(profile["id"])
+    if (act and old_link and act["link"] != old_link and entry
+            and entry["proc"].poll() is None and entry.get("core_proc")):
+        try:
+            switch_node(store, profile, act["id"], manual=False, force=True,
+                        reason="订阅自动刷新:当前节点已更新")
+        except Exception:
+            pass
+    return count, skipped
+
+
+def run_due_subscription_refreshes(fetch_fn=None, now=None):
+    """扫一遍到期环境逐个刷新,返回 [(环境名, 成功, 信息)]。失败静默记录。"""
+    with _lock:
+        store = load_store()
+    results = []
+    for profile in list(store["profiles"]):
+        if not subscription_refresh_due(profile, now):
+            continue
+        try:
+            count, _ = refresh_subscription_recorded(store, profile, fetch_fn)
+            results.append((profile.get("name", ""), True, f"{count} 个节点"))
+        except Exception as e:
+            results.append((profile.get("name", ""), False, str(e)[:120]))
+    return results
+
+
+def watch_subscription_refresh(stop_event=None):
+    """后台线程:每分钟扫到期订阅(间隔可经环境变量缩短,自检用)。"""
+    interval = int(os.environ.get("XPB_SUB_CHECK_SEC") or 60)
+    while True:
+        if stop_event and stop_event.wait(interval):
+            return
+        if not stop_event:
+            time.sleep(interval)
+        try:
+            run_due_subscription_refreshes()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 窗口平铺/聚焦(v0.5.0)
+# 按标题里的「[环境名]」标记找各环境浏览器窗口(标题注入 v0.2.4 已有)。
+# Windows 用 Win32 API;Linux 有 wmctrl 时尽力;macOS 暂不支持(注明)。
+
+def tile_rects(n, work):
+    """n 个窗口在工作区 (x,y,w,h) 里的网格矩形列表(纯函数,方便自检)。"""
+    if n <= 0:
+        return []
+    x, y, w, h = work
+    cols = math.ceil(math.sqrt(n))
+    rows = math.ceil(n / cols)
+    rects = []
+    for i in range(n):
+        r, c = divmod(i, cols)
+        # 最后一行不满时拉宽均分,别留大片空白
+        in_row = cols if r < rows - 1 else n - cols * (rows - 1)
+        cw = w // in_row
+        ch = h // rows
+        rects.append((x + c * cw, y + r * ch,
+                      w - c * cw if c == in_row - 1 else cw,
+                      h - r * ch if r == rows - 1 else ch))
+    return rects
+
+
+def _win_list_windows():
+    """[(hwnd, 标题)] 可见顶层窗口;非 Windows 返回 []。"""
+    if not sys.platform.startswith("win"):
+        return []
+    user32 = ctypes.windll.user32
+    out = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+                                     ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                out.append((hwnd, buf.value))
+        return True
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    return out
+
+
+def _win_work_area():
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+    rect = RECT()
+    # SPI_GETWORKAREA=0x0030:桌面去掉任务栏的工作区
+    if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0,
+                                                  ctypes.byref(rect), 0):
+        return (rect.left, rect.top, rect.right - rect.left,
+                rect.bottom - rect.top)
+    return (0, 0, 1920, 1040)
+
+
+def _find_profile_window(profile, windows=None):
+    """按标题标记找环境窗口 hwnd(Windows)或窗口 id(Linux wmctrl)。"""
+    marker = f"[{profile.get('name', '')}]"
+    if sys.platform.startswith("win"):
+        for hwnd, title in (windows if windows is not None
+                            else _win_list_windows()):
+            if marker in title:
+                return hwnd
+        return None
+    if shutil.which("wmctrl"):
+        try:
+            out = subprocess.run(["wmctrl", "-l"], capture_output=True,
+                                 text=True, timeout=3).stdout
+            for line in out.splitlines():
+                parts = line.split(None, 3)
+                if len(parts) == 4 and marker in parts[3]:
+                    return parts[0]
+        except Exception:
+            pass
+    return None
+
+
+def tile_windows(store):
+    """一键平铺运行中的环境窗口。返回 {tiled:[名], missed:[名], message}。"""
+    running = [p for p in store["profiles"] if is_running(p["id"])]
+    if not running:
+        return {"tiled": [], "missed": [], "message": "没有运行中的环境窗口"}
+    if sys.platform == "darwin":
+        raise RuntimeError("macOS 暂不支持窗口平铺,请手动拖放排列")
+    windows = _win_list_windows() if sys.platform.startswith("win") else None
+    found, missed = [], []
+    for p in running:
+        hwnd = _find_profile_window(p, windows)
+        (found if hwnd else missed).append((p, hwnd) if hwnd else p)
+    if not found:
+        raise RuntimeError("没找到环境窗口(标题标记要在打开网页后才出现,"
+                           "先在每个窗口打开任意网页再平铺)")
+    if sys.platform.startswith("win"):
+        user32 = ctypes.windll.user32
+        rects = tile_rects(len(found), _win_work_area())
+        for (p, hwnd), (x, y, w, h) in zip(found, rects):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE:最小化的先还原
+            user32.MoveWindow(hwnd, x, y, w, h, True)
+    elif shutil.which("wmctrl"):
+        work = (0, 0, 1920, 1040)
+        if shutil.which("xdotool"):
+            try:
+                geo = subprocess.run(["xdotool", "getdisplaygeometry"],
+                                     capture_output=True, text=True,
+                                     timeout=3).stdout.split()
+                work = (0, 0, int(geo[0]), int(geo[1]) - 40)
+            except Exception:
+                pass
+        rects = tile_rects(len(found), work)
+        for (p, wid), (x, y, w, h) in zip(found, rects):
+            subprocess.run(["wmctrl", "-i", "-r", wid, "-e",
+                            f"0,{x},{y},{w},{h}"], timeout=3)
+    else:
+        raise RuntimeError("当前系统不支持窗口平铺(Linux 需装 wmctrl)")
+    return {"tiled": [p["name"] for p, _ in found],
+            "missed": [p["name"] for p in missed],
+            "message": f"已平铺 {len(found)} 个窗口" +
+                       (f",{len(missed)} 个没找到(先打开任意网页)" if missed else "")}
+
+
+def focus_profile_window(profile):
+    """把环境窗口带到前台(快捷键在已运行时用)。成功返回 True。"""
+    hwnd = _find_profile_window(profile)
+    if not hwnd:
+        return False
+    if sys.platform.startswith("win"):
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        return bool(user32.SetForegroundWindow(hwnd))
+    if shutil.which("wmctrl"):
+        subprocess.run(["wmctrl", "-i", "-a", hwnd], timeout=3)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- 快捷键(v0.5.0)
+# 管理界面内 Ctrl+Alt+1~9 始终可用;Windows 另注册系统级热键
+# (RegisterHotKey),浏览器在前台时也能按。热键冲突(被别的软件占)
+# 注册失败静默跳过,不影响管理界面内快捷键。
+
+def dedupe_hotkey(store, profile):
+    """同一数字只绑一个环境:新绑的生效,旧的自动解绑。返回被解绑的环境名。"""
+    hk = str(profile.get("hotkey", "") or "")
+    cleared = []
+    if hk:
+        for other in store["profiles"]:
+            if other["id"] != profile["id"] and str(other.get("hotkey", "")) == hk:
+                other["hotkey"] = ""
+                cleared.append(other.get("name", ""))
+    return cleared
+
+
+def hotkey_action(profile_id):
+    """快捷键动作:未运行则启动,运行中则聚焦窗口。返回提示文字。"""
+    with _lock:
+        store = load_store()
+    profile = next((p for p in store["profiles"] if p["id"] == profile_id), None)
+    if not profile:
+        return "环境不存在"
+    if is_running(profile_id):
+        return (f"已切到「{profile['name']}」" if focus_profile_window(profile)
+                else f"「{profile['name']}」已在运行")
+    launch_profile(store, profile)
+    return f"已启动「{profile['name']}」"
+
+
+def watch_global_hotkeys(stop_event=None):
+    """Windows 系统级热键线程:每 5 秒对齐注册表(改绑/解绑自动跟随),
+    消息循环里收到 WM_HOTKEY 就执行对应环境动作。非 Windows 直接返回。"""
+    if not sys.platform.startswith("win"):
+        return
+    user32 = ctypes.windll.user32
+    MOD_CONTROL, MOD_ALT, MOD_NOREPEAT = 0x0002, 0x0001, 0x4000
+    WM_HOTKEY = 0x0312
+
+    class MSG(ctypes.Structure):
+        _fields_ = [("hwnd", ctypes.c_void_p), ("message", ctypes.c_uint),
+                    ("wParam", ctypes.c_size_t), ("lParam", ctypes.c_ssize_t),
+                    ("time", ctypes.c_ulong),
+                    ("pt_x", ctypes.c_long), ("pt_y", ctypes.c_long)]
+    registered = {}  # hotkey_id -> (digit, profile_id)
+    signature = None
+    last_sync = 0.0
+    msg = MSG()
+    while not (stop_event and stop_event.is_set()):
+        try:
+            if time.time() - last_sync > 5:
+                last_sync = time.time()
+                with _lock:
+                    store = load_store()
+                wanted = {p["hotkey"]: p["id"] for p in store["profiles"]
+                          if str(p.get("hotkey", "")) in "123456789"
+                          and p.get("hotkey")}
+                sig = tuple(sorted(wanted.items()))
+                if sig != signature:
+                    signature = sig
+                    for hid in list(registered):
+                        user32.UnregisterHotKey(None, hid)
+                    registered = {}
+                    for digit, pid in wanted.items():
+                        hid = int(digit)
+                        # VK 数字键码 = ASCII '1'..'9'
+                        if user32.RegisterHotKey(
+                                None, hid,
+                                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                                ord(digit)):
+                            registered[hid] = (digit, pid)
+            if user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                if msg.message == WM_HOTKEY and msg.wParam in registered:
+                    pid = registered[msg.wParam][1]
+                    threading.Thread(target=lambda: _hotkey_quiet(pid),
+                                     daemon=True).start()
+            else:
+                time.sleep(0.05)
+        except Exception:
+            time.sleep(1)
+
+
+def _hotkey_quiet(profile_id):
+    try:
+        hotkey_action(profile_id)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- HTTP 服务
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -2162,6 +2825,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/profiles":
             with _lock:
                 store = load_store()
+                changed = False
+                for p in store["profiles"]:
+                    entry = _running.get(p["id"])
+                    if entry and is_running(p["id"]):
+                        changed = sync_entry_traffic(p, entry) or changed
+                if changed:
+                    save_store(store)
             profiles = [public_profile(p, running=is_running(p["id"]))
                         for p in store["profiles"]]
             core_type, core_path = detect_core(store)
@@ -2237,9 +2907,11 @@ class Handler(BaseHTTPRequestHandler):
                     p = sanitize_profile(body)
                     assign_color(store, p)
                     store["profiles"].append(p)
+                    cleared = dedupe_hotkey(store, p)
                     save_store(store)
                 (PROFILES_ROOT / p["id"]).mkdir(parents=True, exist_ok=True)
-                self._send_json({"ok": True, "profile": public_profile(p)})
+                self._send_json({"ok": True, "profile": public_profile(p),
+                                 "hotkey_cleared": cleared})
             elif path == "/api/profiles/import":
                 # 批量导入节点链接:一行一个,备注名当环境名
                 lines = str(body.get("links", "")).splitlines()
@@ -2277,6 +2949,10 @@ class Handler(BaseHTTPRequestHandler):
                     store = load_store()
                 results = group_action(store, str(body.get("group", "")), action)
                 self._send_json({"ok": True, "results": results})
+            elif path == "/api/windows/tile":
+                with _lock:
+                    store = load_store()
+                self._send_json({"ok": True, **tile_windows(store)})
             elif path == "/api/core/download":
                 self._send_json(start_core_download())
             elif path == "/api/settings/pick-browser":
@@ -2305,7 +2981,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_store(store)
                 self._send_json({"ok": True})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -2317,6 +2993,9 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "launch":
                     launch_profile(store, profile)
                     self._send_json({"ok": True})
+                elif action == "focus":
+                    self._send_json({"ok": True,
+                                     "focused": focus_profile_window(profile)})
                 elif action == "switch-node":
                     live, message = switch_node(
                         store, profile, str(body.get("node_id", "")))
@@ -2338,7 +3017,7 @@ class Handler(BaseHTTPRequestHandler):
                         with _lock:
                             profile["subscription_url"] = new_url
                             save_store(store)
-                    count, skipped = refresh_subscription(store, profile)
+                    count, skipped = refresh_subscription_recorded(store, profile)
                     self._send_json({"ok": True, "count": count,
                                      "skipped": skipped,
                                      "profile": public_profile(
@@ -2368,9 +3047,11 @@ class Handler(BaseHTTPRequestHandler):
                 for i, p in enumerate(store["profiles"]):
                     if p["id"] == m.group(1):
                         store["profiles"][i] = sanitize_profile(body, existing=p)
+                        cleared = dedupe_hotkey(store, store["profiles"][i])
                         save_store(store)
                         return self._send_json(
-                            {"ok": True, "profile": public_profile(store["profiles"][i])})
+                            {"ok": True, "hotkey_cleared": cleared,
+                             "profile": public_profile(store["profiles"][i])})
         except ValueError as e:
             return self._send_json({"error": str(e)}, 400)
         self._send_json({"error": "环境不存在"}, 404)
@@ -2407,7 +3088,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 .hero h1{font-size:32px;letter-spacing:1px}.hero p{opacity:.9;margin-top:10px;font-size:15px}
 .wrap{max-width:1080px;margin:-36px auto 60px;padding:0 24px;position:relative;z-index:2}
 .bar{background:rgba(255,255,255,.85);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:20px;padding:16px 20px;display:flex;gap:12px;align-items:center;box-shadow:0 12px 32px rgba(37,99,235,.12);flex-wrap:wrap}
-.bar .grow{flex:1}.hint{color:var(--muted);font-size:13px}
+.bar .grow{flex:1}.search{padding:10px 14px;border:1.5px solid var(--line);border-radius:12px;font:inherit;min-width:200px}.search:focus{outline:none;border-color:var(--blue)}
+.copybtn{padding:2px 10px;border-radius:999px;background:#eef2ff;color:var(--deep);font-size:12px;margin-left:6px}.hint{color:var(--muted);font-size:13px}
 button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px;transition:.18s}
 .btn{background:linear-gradient(120deg,var(--blue),var(--purple));color:#fff;font-weight:600;box-shadow:0 6px 16px rgba(37,99,235,.35)}
 .btn:hover{transform:translateY(-1px);box-shadow:0 10px 22px rgba(37,99,235,.4)}
@@ -2461,6 +3143,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 不存密码 · 不联网上报</p></div></header>
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
+<input class="search" id="searchBox" placeholder="搜索环境(名称/分组/账号/备注)" oninput="renderProfiles()">
+<button class="btn-ghost" onclick="tileWindows(this)">窗口平铺</button>
 <button class="btn-ghost" onclick="openSettings()">设置</button>
 <button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
 <button class="btn-ghost" onclick="exportBackup()">导出备份</button>
@@ -2478,6 +3162,16 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01">
 <label>分组(可空,如:Hark 账号组;同组可一键全开全关)</label>
 <input id="f_group" list="groupList" placeholder="如:Hark 账号组"><datalist id="groupList"></datalist>
+<label>账号备注(账号邮箱/用户名,方便找号;只记账号,不存密码——密码靠浏览器自带保存)</label>
+<input id="f_account" placeholder="如:wz01@example.com">
+<label>快捷键(启动/聚焦这个环境;管理界面内可用,Windows 下系统级也可用)</label>
+<select id="f_hotkey" class="nodesel" style="margin-top:0">
+<option value="">不绑</option>
+<option value="1">Ctrl+Alt+1</option><option value="2">Ctrl+Alt+2</option>
+<option value="3">Ctrl+Alt+3</option><option value="4">Ctrl+Alt+4</option>
+<option value="5">Ctrl+Alt+5</option><option value="6">Ctrl+Alt+6</option>
+<option value="7">Ctrl+Alt+7</option><option value="8">Ctrl+Alt+8</option>
+<option value="9">Ctrl+Alt+9</option></select>
 <label>标记颜色(卡片色条 + 窗口标题圆点 + 页面顶部色条同色)</label>
 <div class="swatches" id="f_colors"></div>
 <label>起始网址</label><input id="f_start_url" placeholder="如:hark.com">
@@ -2494,6 +3188,10 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <p class="hint" id="subHint"></p>
 <label style="display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink)">
 <input type="checkbox" id="f_clear_subscription" style="width:auto">清除已保存的订阅地址(已拉的节点保留)</label>
+<label>订阅定时自动刷新(后台自动拉,失败不打扰,卡片显示上次结果)</label>
+<select id="f_subscription_auto_hours" class="nodesel" style="margin-top:0">
+<option value="0">关(只手动刷新)</option><option value="6">每 6 小时</option>
+<option value="12">每 12 小时</option><option value="24">每 24 小时</option></select>
 <label>已保存的节点(点选为当前使用,可存多个备用;订阅节点刷新时整表更新,手动添加的保留)</label>
 <div class="nodelist" id="nodeList"></div>
 <label>添加节点链接(vless / trojan / ss / hysteria2,一行一个可粘多条)</label>
@@ -2557,6 +3255,14 @@ async function load(){
   $('empty').style.display=profiles.length?'none':'block';
   $('groupList').innerHTML=[...new Set(profiles.map(p=>p.group).filter(Boolean))]
     .map(g=>`<option value="${esc(g)}">`).join('');
+  renderProfiles();
+}
+function renderProfiles(){
+  const q=($('searchBox').value||'').trim().toLowerCase();
+  const shown=!q?profiles:profiles.filter(p=>[p.name,p.group,p.account,p.note,p.start_url,p.node_name]
+    .some(v=>String(v||'').toLowerCase().includes(q)));
+  if(!shown.length&&profiles.length){
+    $('groups').innerHTML='<div class="empty">没有匹配「'+esc(q)+'」的环境</div>';return}
   const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
     <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
     ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
@@ -2568,6 +3274,10 @@ async function load(){
       ${p.has_subscription?`<span class="tag">订阅 ${p.subscription_node_count} 节点${p.subscription_host?' · '+esc(p.subscription_host):''}</span>`:''}
       ${p.auto_switch?`<span class="tag">自动切换${p.auto_paused?'(已暂停,重启恢复)':''}</span>`:''}
       ${p.last_switch?`<div>上次切换:${esc(p.last_switch.from_name||'—')} → ${esc(p.last_switch.to_name||'—')}(${esc(p.last_switch.reason||'')})</div>`:''}
+      ${p.account?`<div>账号:${esc(p.account)}<button class="copybtn" onclick="copyAccount('${p.id}')">复制</button></div>`:''}
+      ${p.hotkey?`<span class="tag">快捷键 Ctrl+Alt+${esc(p.hotkey)}</span>`:''}
+      ${p.traffic&&(p.traffic.available||p.traffic.total_up||p.traffic.total_down)?`<div>流量 本次 ↑${fmtBytes(p.traffic.session_up)} ↓${fmtBytes(p.traffic.session_down)} · 累计 ↑${fmtBytes(p.traffic.total_up)} ↓${fmtBytes(p.traffic.total_down)}</div>`:''}
+      ${p.has_subscription&&p.subscription_last_result?`<div>订阅上次刷新:${new Date(p.subscription_last_result.at*1000).toLocaleString()} ${p.subscription_last_result.ok?'✔':'✘'} ${esc(p.subscription_last_result.message||'')}${p.subscription_auto_hours?`(每${p.subscription_auto_hours}小时自动)`:''}</div>`:''}
       ${p.note?`<div>${esc(p.note)}</div>`:''}
     </div>
     ${(p.nodes||[]).length>1?`<select class="nodesel" onchange="switchNode('${p.id}',this.value)" title="切换当前节点${p.running?'(运行中立即生效,不用关窗口)':''}">
@@ -2584,11 +3294,11 @@ async function load(){
       <button class="btn-ghost" onclick="openForm('${p.id}')">编辑</button>
       <button class="btn-ghost" onclick="del('${p.id}')">删除</button>
     </div></article>`;
-  const groupNames=[...new Set(profiles.map(p=>p.group||''))];
+  const groupNames=[...new Set(shown.map(p=>p.group||''))];
   const ordered=groupNames.filter(g=>g).concat(groupNames.includes('')?['']:[]);
   lastGroups=ordered;
   $('groups').innerHTML=ordered.map((g,gi)=>{
-    const items=profiles.filter(p=>(p.group||'')===g);
+    const items=shown.filter(p=>(p.group||'')===g);
     const head=(ordered.length>1||g)?`<div class="grouphead"><h2>${esc(g||'未分组')}</h2>
       <span class="hint">${items.length} 个环境 · ${items.filter(p=>p.running).length} 运行中</span>
       <button class="btn-ghost" onclick="groupAct(lastGroups[${gi}],'launch')">一键全开</button>
@@ -2685,7 +3395,7 @@ function toggleMode(){const m=document.querySelector('input[name=proxy_mode]:che
   $('box_node').style.display=m==='node'?'block':'none'}
 function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   $('formTitle').textContent=id?'编辑环境':'新建环境';
-  for(const k of['id','name','group','start_url','proxy','lang','timezone','user_agent','note'])
+  for(const k of['id','name','group','account','start_url','proxy','lang','timezone','user_agent','note'])
     $('f_'+k).value=p[k]||'';
   $('f_node_link').value='';  // 链接含密钥不回填,只用于新增
   $('f_subscription_url').value='';  // 订阅含 token 不回填,留空=不改
@@ -2694,6 +3404,8 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
     ?`已保存订阅(${p.subscription_host||''},${p.subscription_node_count} 个节点`
       +(p.subscription_updated_at?`,上次刷新 ${new Date(p.subscription_updated_at*1000).toLocaleString()}`:'')+')'
     :'还没填订阅;填好保存后点「刷新订阅」拉节点';
+  $('f_hotkey').value=p.hotkey||'';
+  $('f_subscription_auto_hours').value=String(p.subscription_auto_hours||0);
   $('f_auto_switch').checked=!!p.auto_switch;
   $('f_auto_interval_min').value=p.auto_interval_min||5;
   removeNodeIds=new Set();
@@ -2705,13 +3417,15 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   document.querySelector(`input[name=proxy_mode][value=${mode}]`).checked=true;
   toggleMode();dlg.showModal()}
 async function saveProfile(e){e.preventDefault();
-  const body={};for(const k of['name','group','start_url','proxy','lang','timezone','user_agent','note'])
+  const body={};for(const k of['name','group','account','start_url','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
   body.color=document.querySelector('input[name=f_color]:checked').value;
   body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
   body.node_links=$('f_node_link').value;
   body.subscription_url=$('f_subscription_url').value.trim();
   body.clear_subscription=$('f_clear_subscription').checked;
+  body.hotkey=$('f_hotkey').value;
+  body.subscription_auto_hours=parseInt($('f_subscription_auto_hours').value||'0',10);
   body.auto_switch=$('f_auto_switch').checked;
   body.auto_interval_min=parseInt($('f_auto_interval_min').value||'5',10);
   body.remove_node_ids=[...removeNodeIds];
@@ -2758,6 +3472,30 @@ async function importLinks(e){e.preventDefault();
     dlgImport.close();$('i_links').value='';
     toast(`导入 ${d.created} 个环境`+(d.errors.length?`,${d.errors.length} 行失败(第 ${d.errors.map(x=>x.line).join('、')} 行)`:''));
     load()}catch(err){toast(err.message)}return false}
+function fmtBytes(n){n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;
+  while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n.toFixed(0))+u[i]}
+async function copyAccount(id){const p=profiles.find(x=>x.id===id);if(!p||!p.account)return;
+  try{await navigator.clipboard.writeText(p.account);toast('账号已复制')}
+  catch(e){const t=document.createElement('textarea');t.value=p.account;
+    document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();
+    toast('账号已复制')}}
+async function tileWindows(btn){btn.disabled=true;
+  try{const d=await api('/api/windows/tile',{method:'POST'});toast(d.message)}
+  catch(e){toast(e.message)}btn.disabled=false}
+document.addEventListener('keydown',async e=>{
+  if(!e.ctrlKey||!e.altKey||e.metaKey)return;
+  if(!/^[1-9]$/.test(e.key))return;
+  const tag=(document.activeElement||{}).tagName;
+  if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
+  if(document.querySelector('dialog[open]'))return;
+  const p=profiles.find(x=>x.hotkey===e.key);
+  if(!p)return;
+  e.preventDefault();
+  try{if(p.running){const d=await api(`/api/profiles/${p.id}/focus`,{method:'POST'});
+      toast(d.focused?('已切到「'+p.name+'」'):('「'+p.name+'」已在运行'))}
+    else{await api(`/api/profiles/${p.id}/launch`,{method:'POST'});
+      toast('已启动「'+p.name+'」');setTimeout(load,600)}}
+  catch(err){toast(err.message)}});
 load();setInterval(load,5000);
 </script></body></html>
 """
@@ -2767,6 +3505,8 @@ def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     PROFILES_ROOT.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    threading.Thread(target=watch_subscription_refresh, daemon=True).start()
+    threading.Thread(target=watch_global_hotkeys, daemon=True).start()
     url = f"http://{HOST}:{PORT}/"
     print(f"{APP_NAME} v{VERSION} 已启动:{url}")
     print("按 Ctrl+C 退出。数据目录:", DATA_DIR)

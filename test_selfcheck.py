@@ -314,6 +314,138 @@ def unit_tests():
         app.test_node, app.switch_node = saved[0], saved[1]
         app._running.clear()
         app._running.update(saved[2])
+    # ---- v0.5.0:账号备注/快捷键/平铺/流量/定时刷新
+    ap = app.sanitize_profile({"name": "账号环境", "account": "wz01@example.com",
+                               "hotkey": "1", "subscription_auto_hours": 12})
+    assert ap["account"] == "wz01@example.com" and ap["hotkey"] == "1"
+    assert ap["subscription_auto_hours"] == 12
+    pub_ap = app.public_profile(ap)
+    assert pub_ap["account"] == "wz01@example.com" and pub_ap["hotkey"] == "1"
+    assert pub_ap["traffic"]["available"] is False
+    try:
+        app.sanitize_profile({"name": "x", "hotkey": "0"})
+        raise AssertionError("非法快捷键应报错")
+    except ValueError:
+        pass
+    other = app.sanitize_profile({"name": "另一个", "hotkey": "1"})
+    hk_store = {"profiles": [ap, other]}
+    cleared = app.dedupe_hotkey(hk_store, other)
+    assert cleared == ["账号环境"] and ap["hotkey"] == "" and other["hotkey"] == "1"
+    # 平铺矩形:不重叠、总面积=工作区、都在界内
+    for n in (1, 2, 3, 4, 5, 9):
+        rects = app.tile_rects(n, (0, 0, 1920, 1040))
+        assert len(rects) == n
+        assert sum(w * h for _, _, w, h in rects) == 1920 * 1040, (n, rects)
+        for x, y, w, h in rects:
+            assert 0 <= x and 0 <= y and x + w <= 1920 and y + h <= 1040
+    assert app.tile_rects(0, (0, 0, 100, 100)) == []
+    assert app.format_bytes(512) == "512B" and app.format_bytes(1536) == "1.5KB"
+    assert app.format_bytes(5 * 1024 ** 3) == "5.0GB"
+    # 流量统计:本地 SOCKS 中继转发并计数(假上游 SOCKS -> 本地 HTTP)
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    import socket as _sock5
+    import struct as _struct5
+    import threading as _th
+    class _Echo(_BH):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            body = b"hello-traffic" * 100
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    echo_srv = _TS(("127.0.0.1", 0), _Echo)
+    _th.Thread(target=echo_srv.serve_forever, daemon=True).start()
+    # 假上游 SOCKS5:收到 CONNECT 后直连目标(模拟节点核心)
+    fake_socks = _sock5.socket()
+    fake_socks.bind(("127.0.0.1", 0)); fake_socks.listen(5)
+    def _fake_socks_loop():
+        while True:
+            try:
+                c, _ = fake_socks.accept()
+            except OSError:
+                return
+            def _h(c=c):
+                try:
+                    head = c.recv(2); c.recv(head[1]); c.sendall(b"\x05\x00")
+                    req = c.recv(4)
+                    if req[3] == 1:
+                        host = _sock5.inet_ntoa(c.recv(4))
+                    else:
+                        host = c.recv(c.recv(1)[0]).decode()
+                    tport = _struct5.unpack(">H", c.recv(2))[0]
+                    up = _sock5.create_connection((host, tport), timeout=5)
+                    c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                    def _pump(a, b):
+                        try:
+                            while True:
+                                d = a.recv(65536)
+                                if not d:
+                                    break
+                                b.sendall(d)
+                        except OSError:
+                            pass
+                        finally:
+                            try:
+                                b.shutdown(_sock5.SHUT_WR)
+                            except OSError:
+                                pass
+                    _th.Thread(target=_pump, args=(c, up), daemon=True).start()
+                    _pump(up, c)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+            _th.Thread(target=_h, daemon=True).start()
+    _th.Thread(target=_fake_socks_loop, daemon=True).start()
+    relay = app.SocksRelay(fake_socks.getsockname()[1])
+    relay.start()
+    status, body = app._socks5_http(
+        relay.port, f"127.0.0.1:{echo_srv.server_address[1]}", "/", timeout=5)
+    assert status == 200 and "hello-traffic" in body, (status, body[:80])
+    time.sleep(0.3)
+    up_n, down_n = relay.counters()
+    assert up_n > 0 and down_n >= 1300, (up_n, down_n)
+    entry5 = {"relay": relay, "traffic_persisted_up": 0,
+              "traffic_persisted_down": 0}
+    assert app.session_traffic(entry5) == (up_n, down_n)
+    prof5 = {"traffic_total_up": 500, "traffic_total_down": 700}
+    assert app.sync_entry_traffic(prof5, entry5) is True
+    assert prof5["traffic_total_up"] == 500 + up_n
+    assert prof5["traffic_total_down"] == 700 + down_n
+    assert app.sync_entry_traffic(prof5, entry5) is False  # 无增量不重复计
+    app._close_relay(entry5)
+    assert app.session_traffic(entry5) == (up_n, down_n)  # 关后仍可读最终值
+    assert app.session_traffic({}) is None  # 直连/手填代理无统计
+    fake_socks.close(); echo_srv.shutdown()
+    # 定时刷新到期判断 + 失败记录
+    now5 = 1_800_000_000
+    due_p = {"subscription_url": "https://example.com/sub?token=SECRET",
+             "subscription_auto_hours": 6,
+             "subscription_last_attempt_at": now5 - 7 * 3600,
+             "subscription_updated_at": now5 - 7 * 3600, "nodes": []}
+    assert app.subscription_refresh_due(due_p, now5) is True
+    due_p["subscription_last_attempt_at"] = now5 - 3600
+    assert app.subscription_refresh_due(due_p, now5) is False
+    due_p["subscription_auto_hours"] = 0
+    due_p["subscription_last_attempt_at"] = 0
+    assert app.subscription_refresh_due(due_p, now5) is False
+    fail_store = {"profiles": [due_p]}
+    try:
+        app.refresh_subscription_recorded(
+            fail_store, due_p,
+            fetch_fn=lambda url: (_ for _ in ()).throw(RuntimeError("拉取失败X")))
+        raise AssertionError("刷新失败应抛错")
+    except RuntimeError:
+        pass
+    assert due_p["subscription_last_result"]["ok"] is False
+    assert "拉取失败X" in due_p["subscription_last_result"]["message"]
+    assert "SECRET" not in due_p["subscription_last_result"]["message"]
+    # 前端含搜索/平铺/复制账号/快捷键
+    for needle in ("searchBox", "renderProfiles", "tileWindows",
+                   "copyAccount", "Ctrl+Alt", "f_account", "f_hotkey",
+                   "f_subscription_auto_hours", "不存密码"):
+        assert needle in app.INDEX_HTML, needle
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -455,7 +587,34 @@ def main():
         assert oct(core_cfg.stat().st_mode)[-3:] == "600", "核心配置权限没收紧"
         core_port = (tmp / "data" / "cores" / f"{np['id']}.json.port").read_text()
         args = (tmp / "args.txt").read_text()
-        assert f"--proxy-server=socks5://127.0.0.1:{core_port}" in args, f"浏览器没走本地核心:{args}"
+        # 浏览器走本地计数中继(中继再转发到核心端口),不是直连核心
+        import re as _re5
+        m5 = _re5.search(r"--proxy-server=socks5://127\.0\.0\.1:(\d+)", args)
+        assert m5 and m5.group(1) != core_port, f"浏览器没走计数中继:{args}"
+        relay_port = int(m5.group(1))
+        # 经中继发请求应能通到测速目标且流量被计数
+        import socket as _sock6
+        import struct as _struct6
+        with _sock6.create_connection(("127.0.0.1", relay_port), timeout=5) as _c:
+            _c.sendall(b"\x05\x01\x00"); assert _c.recv(2) == b"\x05\x00"
+            _host, _tport = target_host.rsplit(":", 1)
+            _c.sendall(b"\x05\x01\x00\x01" + _sock6.inet_aton(_host)
+                       + _struct6.pack(">H", int(_tport)))
+            _rep = _c.recv(10)
+            assert _rep[1] == 0, _rep
+            _c.sendall(b"GET /generate_204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            _data = b""
+            while True:
+                _chunk = _c.recv(4096)
+                if not _chunk:
+                    break
+                _data += _chunk
+            assert b"204" in _data.split(b"\r\n")[0], _data[:80]
+        time.sleep(0.3)
+        _prof_now = call("GET", "/api/profiles")["profiles"][0]
+        assert _prof_now["traffic"]["available"] is True, _prof_now["traffic"]
+        assert _prof_now["traffic"]["session_up"] > 0, _prof_now["traffic"]
+        assert _prof_now["traffic"]["session_down"] > 0, _prof_now["traffic"]
         assert FAKE_UUID not in args, "浏览器参数里漏了 UUID"
         assert call("GET", "/api/profiles")["profiles"][0]["running"] is True
 
@@ -615,6 +774,24 @@ def main():
         # 保存浏览器路径后列表回显种类
         call("POST", "/api/settings", {"browser_path": r"C:\Program Files\Google\Chrome\Application\chrome.exe"})
         assert call("GET", "/api/profiles")["browser_label"] == "Google Chrome"
+        # ---- v0.5.0 接口:账号备注/快捷键唯一/平铺/聚焦
+        a1 = call("POST", "/api/profiles",
+                  {"name": "快捷一", "account": "wz01@example.com",
+                   "hotkey": "1"})["profile"]
+        assert a1["account"] == "wz01@example.com" and a1["hotkey"] == "1"
+        a2 = call("POST", "/api/profiles",
+                  {"name": "快捷二", "hotkey": "1"})
+        assert a2["hotkey_cleared"] == ["快捷一"], a2
+        by_name = {x["name"]: x for x in call("GET", "/api/profiles")["profiles"]}
+        assert by_name["快捷一"]["hotkey"] == ""
+        assert by_name["快捷二"]["hotkey"] == "1"
+        assert by_name["快捷一"]["traffic"]["available"] is False
+        tile = call("POST", "/api/windows/tile")
+        assert tile["ok"] and tile["tiled"] == [], tile
+        foc = call("POST", f"/api/profiles/{a1['id']}/focus")
+        assert foc["ok"] and foc["focused"] is False, foc
+        for x in call("GET", "/api/profiles")["profiles"]:
+            call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         print("自检全部通过 ✔")
     finally:
         server.terminate()
