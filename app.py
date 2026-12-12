@@ -48,7 +48,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -1418,6 +1418,9 @@ def build_command(browser_path, profile, debug_port, effective_proxy=None):
         "--no-default-browser-check",
         # 关窗后别在后台赖着不退,否则卡片状态一直显示运行中
         "--disable-background-mode",
+        # 开 Chrome 自带密码导入(密码管理器设置页出现「导入」按钮),
+        # 导入全程在浏览器里完成,工具不碰密码文件内容
+        "--enable-features=PasswordImport",
         f"--remote-debugging-port={debug_port}",
         "--remote-debugging-address=127.0.0.1",
     ]
@@ -1609,6 +1612,63 @@ def open_site(store, profile, site_id="", url=""):
         return False, "已在环境窗口打开"
     launch_profile(store, profile, start_url_override=target)
     return True, "已启动环境并打开网站"
+
+
+# ---------------------------------------------------------------- 密码导入
+# Chrome 密码库是加密的(Login Data + DPAPI),工具不读不写密码库,
+# 也不接收密码明文。导入走 Chrome 自带功能:启动带 PasswordImport
+# 开关,打开 chrome://password-manager/settings,用户在浏览器里选
+# 导出的 CSV 文件完成导入。工具只负责把页面打开、给分步说明。
+PASSWORD_IMPORT_URL = "chrome://password-manager/settings"
+
+
+def open_password_import(store, profile):
+    """打开该环境的 Chrome 密码管理器设置页(导入入口在那里)。
+    运行中在窗口新开标签页,未运行启动环境直接打开该页。"""
+    if is_running(profile["id"]):
+        entry = _running[profile["id"]]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{entry['debug_port']}/json/new?"
+            + quote(PASSWORD_IMPORT_URL, safe=""),
+            method="PUT")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read()
+        except Exception as e:
+            raise RuntimeError(f"在窗口里打开密码导入页失败:{e}")
+        return False, "已在环境窗口打开密码管理器设置页"
+    launch_profile(store, profile, start_url_override=PASSWORD_IMPORT_URL)
+    return True, "已启动环境并打开密码管理器设置页"
+
+
+def merge_password_sites(profile, rows):
+    """把密码 CSV 里的网站+账号合并成卡片备注行(可选功能)。
+    rows 只含 url/account —— 前端解析 CSV 时只提取 name/url/username
+    三列,密码列在浏览器页面里就丢弃,根本不发给后端;后端也只认
+    url/account 两个字段,多传的字段一律忽略不落盘。
+    返回 (新增数, 跳过数)。sites 上限 20,超出算跳过。"""
+    migrate_profile_sites(profile)
+    existing = {(x["url"].strip().lower(), x["account"].strip().lower())
+                for x in profile["sites"]}
+    added = skipped = 0
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            skipped += 1
+            continue
+        url = str(r.get("url", "")).strip()[:300]
+        account = str(r.get("account", "")).strip()[:120]
+        if not url or (url.lower(), account.lower()) in existing:
+            skipped += 1
+            continue
+        if len(profile["sites"]) >= 20:
+            skipped += 1
+            continue
+        profile["sites"].append({"id": uuid.uuid4().hex[:10],
+                                  "url": url, "account": account})
+        existing.add((url.lower(), account.lower()))
+        added += 1
+    migrate_profile_sites(profile)
+    return added, skipped
 
 
 # ---------------------------------------------------------------- 节点测速
@@ -3264,7 +3324,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_store(store)
                 self._send_json({"ok": True})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|open-password-import|import-password-sites)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -3282,6 +3342,22 @@ class Handler(BaseHTTPRequestHandler):
                         str(body.get("url", "")))
                     self._send_json({"ok": True, "launched": launched,
                                      "message": message})
+                elif action == "open-password-import":
+                    launched, message = open_password_import(store, profile)
+                    self._send_json({"ok": True, "launched": launched,
+                                     "message": message})
+                elif action == "import-password-sites":
+                    # 只收 url/account;前端已丢弃密码列,这里再兜底只取两字段
+                    rows = body.get("sites")
+                    if not isinstance(rows, list):
+                        raise ValueError("sites 要是列表")
+                    with _lock:
+                        added, skipped = merge_password_sites(profile, rows)
+                        save_store(store)
+                    self._send_json({"ok": True, "added": added,
+                                     "skipped": skipped,
+                                     "profile": public_profile(
+                                         profile, running=is_running(pid))})
                 elif action == "focus":
                     self._send_json({"ok": True,
                                      "focused": focus_profile_window(profile)})
@@ -3580,6 +3656,19 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>起始网址(可选,全部环境共用)</label><input id="i_start_url" placeholder="如:hark.com">
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgImport.close()">取消</button>
 <button class="btn">导入</button></div></form></dialog>
+<dialog id="dlgPw" class="mid"><form class="form" method="dialog">
+<div class="dlg-head"><h2>导入 Chrome 密码</h2><p class="hint" id="pwEnvName"></p><button type="button" class="dlg-x" title="关闭" onclick="dlgPw.close()">✕</button></div>
+<p class="hint" style="line-height:1.9">
+<b>第 1 步 · 导出:</b>在日常 Chrome 打开「设置 → 自动填充和密码 → Google 密码管理器 → 设置」,点「导出密码」,保存成 CSV 文件(会要求输开机密码)。<br>
+<b>第 2 步 · 导入:</b>点下面按钮打开这个环境的密码管理器设置页,在页面里点「导入密码」,选刚导出的 CSV 文件。<br>
+<b>第 3 步 · 删文件:</b>导入完<b style="color:#dc2626">立刻删除导出的 CSV</b>——它是明文,谁拿到谁就有全部密码,回收站里也清掉。</p>
+<p class="hint">本工具不读取、不存储你的密码:导入全程在 Chrome 里完成。Edge 环境同理,在打开的页面里找导入入口。</p>
+<button type="button" class="btn" onclick="openPwPage()">打开这个环境的密码导入页</button>
+<div class="sect">可选:顺便生成网站+账号备注</div>
+<p class="hint">选同一个 CSV,工具只取网站和账号两列生成卡片备注行,<b>密码列在页面里就丢弃,不发送、不保存</b>。最多 20 行。</p>
+<button type="button" class="btn-ghost" onclick="document.getElementById('pwCsvFile').click()">选择 CSV 生成备注</button>
+<input type="file" id="pwCsvFile" accept=".csv,text/csv" style="display:none" onchange="pwCsvSites(this)">
+<div class="foot"><button type="button" class="btn-ghost" onclick="dlgPw.close()">关闭</button></div></form></dialog>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
@@ -3657,6 +3746,7 @@ function renderProfiles(){
       <span class="morewrap"><button class="btn-ghost" onclick="toggleMore(event,'${p.id}')">更多</button>
       <span class="moremenu" id="more-${p.id}">
         ${p.has_subscription?`<button onclick="refreshSub('${p.id}',this)">刷新订阅</button>`:''}
+        <button onclick="openPwImport('${p.id}')">导入 Chrome 密码</button>
         <button onclick="cloneProfile('${p.id}')">复制环境</button>
         <button class="danger" onclick="del('${p.id}')">删除环境</button>
       </span></span>
@@ -3728,6 +3818,44 @@ async function cloneProfile(id){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({copy_data:copyData})});
     toast('已复制为「'+d.profile.name+'」');load()}catch(e){toast(e.message)}}
+let pwProfileId='';
+function openPwImport(id){pwProfileId=id;
+  const p=profiles.find(x=>x.id===id);
+  $('pwEnvName').textContent='目标环境:'+(p?p.name:'');
+  dlgPw.showModal()}
+async function openPwPage(){
+  try{const d=await api(`/api/profiles/${pwProfileId}/open-password-import`,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:'{}'});
+    toast(d.message+'——在页面里点「导入密码」选 CSV 文件');
+    dlgPw.close();setTimeout(load,600)}catch(e){toast(e.message)}}
+function parseCsvRows(text){
+  const rows=[];let row=[],cell='',q=false;
+  for(let i=0;i<text.length;i++){const c=text[i];
+    if(q){if(c=='"'){if(text[i+1]=='"'){cell+='"';i++}else q=false}else cell+=c}
+    else if(c=='"')q=true;
+    else if(c==','){row.push(cell);cell=''}
+    else if(c=='\n'||c=='\r'){if(c=='\r'&&text[i+1]=='\n')i++;
+      row.push(cell);cell='';if(row.length>1||row[0])rows.push(row);row=[]}
+    else cell+=c}
+  row.push(cell);if(row.length>1||row[0])rows.push(row);
+  return rows}
+async function pwCsvSites(input){
+  const file=input.files[0];input.value='';if(!file)return;
+  try{const text=await file.text();
+    const rows=parseCsvRows(text);
+    if(!rows.length)throw new Error('CSV 是空的');
+    const head=rows[0].map(h=>h.trim().toLowerCase());
+    const iu=head.indexOf('url'),inm=head.indexOf('name'),
+          iuser=head.indexOf('username');
+    if(iu<0||iuser<0)throw new Error('没认出这是 Chrome 导出的密码 CSV(缺 url/username 列)');
+    // 只提取网站+账号;密码列在这里丢弃,绝不发送
+    const sites=rows.slice(1).map(r=>({url:(r[iu]||r[inm]||'').trim(),
+      account:(r[iuser]||'').trim()})).filter(s=>s.url);
+    if(!sites.length)throw new Error('CSV 里没有可用的网站行');
+    const d=await api(`/api/profiles/${pwProfileId}/import-password-sites`,{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({sites})});
+    toast(`备注已生成:新增 ${d.added} 行,跳过 ${d.skipped} 行(重复或超 20 行上限)。记得删除 CSV 明文文件!`);
+    dlgPw.close();load()}catch(e){toast(e.message)}}
 async function groupAct(group,action){
   try{const d=await api('/api/groups/action',{method:'POST',
     headers:{'Content-Type':'application/json'},

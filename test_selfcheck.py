@@ -94,6 +94,27 @@ def unit_tests():
     assert app.browser_label("/usr/bin/chromium") == "Chromium"
     assert app.browser_label("") == ""
     assert app.resolve_shortcut(r"C:\x\chrome.exe") == r"C:\x\chrome.exe"
+    # 密码导入(v0.5.4):启动带 PasswordImport 开关;备注合并只认
+    # url/account,多传的 password 字段绝不落盘;去重+上限
+    _cmd = app.build_command("chrome", {"id": "pwtest", "start_url": ""}, 9999)
+    assert "--enable-features=PasswordImport" in _cmd, _cmd
+    assert app.PASSWORD_IMPORT_URL == "chrome://password-manager/settings"
+    _pw = {"id": "pw1", "name": "密码环境", "start_url": "hark.com",
+           "account": "a@x.com"}
+    _added, _skipped = app.merge_password_sites(_pw, [
+        {"url": "https://github.com", "account": "wz",
+         "password": "SECRET_PW_SHOULD_NOT_SAVE"},
+        {"url": "hark.com", "account": "a@x.com"},          # 与已有重复
+        {"url": "", "account": "nobody"},                    # 空 url
+        {"url": "https://example.com", "account": "b@x.com",
+         "password": "ANOTHER_SECRET"},
+    ] + [{"url": f"https://s{i}.example.com", "account": "u"}
+         for i in range(30)])
+    assert _added == 20 - 1, (_added, _skipped)  # 已有 1 行,上限 20
+    assert len(_pw["sites"]) == 20
+    _dump = json.dumps(_pw)
+    assert "SECRET_PW" not in _dump and "ANOTHER_SECRET" not in _dump
+    assert "password" not in _dump
     # 颜色标记:校验/自动分配不撞色/老环境稳定分配
     assert app.valid_color("#2563EB") == "#2563eb"
     assert app.valid_color("red") == "" and app.valid_color("#12345") == ""
@@ -927,15 +948,25 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.5.3"
+        assert call("GET", "/api/health")["version"] == "0.5.4"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.5.3" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.5.4" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
                      "@media (max-width:680px)"):
             assert mark in index, f"界面优化标记缺失:{mark}"
+        for mark in ("dlgPw", "openPwImport", "pwCsvSites",
+                     "导入 Chrome 密码", "立刻删除导出的 CSV"):
+            assert mark in index, f"密码导入界面标记缺失:{mark}"
+        # 密码备注接口:只收 url/account,传 password 也不落盘
+        _pwp = call("POST", "/api/profiles", {"name": "密码备注环境"})["profile"]
+        _r = call("POST", f"/api/profiles/{_pwp['id']}/import-password-sites",
+                  {"sites": [{"url": "https://github.com", "account": "wz",
+                              "password": "SECRET_PW_API"}]})
+        assert _r["added"] == 1 and "SECRET_PW_API" not in json.dumps(_r)
+        call("DELETE", f"/api/profiles/{_pwp['id']}?wipe=1")
         assert "__XPB_VERSION__" not in index
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
                                      method="POST", data=b"{}",
