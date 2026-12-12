@@ -712,6 +712,101 @@ def unit_tests():
     app.refresh_subscription(store, sp, fetch_fn=lambda url: new_b64)
     assert sp["active_node_id"] == keep_id
 
+    # ---- v0.6.6 一键设置所有环境节点:替换/追加/订阅/运行中生效/不回显
+    class _BulkFakeProc:
+        def poll(self):
+            return None
+        def terminate(self):
+            pass
+        def wait(self, timeout=None):
+            return 0
+    bp1 = app.sanitize_profile({"name": "批量甲", "group": "Hark组",
+                                "proxy_mode": "node", "node_links": jp,
+                                "subscription_url":
+                                "https://old.example.com/s?token=OLDSECRET"})
+    bp2 = app.sanitize_profile({"name": "批量乙", "group": "Hark组"})
+    bp3 = app.sanitize_profile({"name": "批量丙", "proxy_mode": "node",
+                                "node_links": FAKE_VLESS, "auto_switch": True})
+    bstore = {"profiles": [bp1, bp2, bp3]}
+    # 替换:链接多行,旧节点+旧订阅清掉,当前=第一条;结果不回显链接
+    _r = app.apply_bulk_nodes(bstore, [bp1["id"], bp2["id"]], "replace",
+                              FAKE_VLESS + "\n" + jp + "\n不是链接")
+    assert _r["kind"] == "links" and _r["bad_lines"] == [3], _r
+    assert all(x["ok"] for x in _r["results"]), _r
+    assert len(bp1["nodes"]) == 2 and bp1["node_name"] == "美国节点"
+    assert bp1["subscription_url"] == "" and bp2["proxy_mode"] == "node"
+    assert FAKE_UUID not in json.dumps(_r) and "OLDSECRET" not in json.dumps(_r)
+    # 追加:现有保留、当前不变、重复跳过
+    _sg = ("ss://" + base64.urlsafe_b64encode(b"aes-256-gcm:fakepass")
+           .decode().rstrip("=") + "@sg.example.com:8388#新加坡")
+    _r = app.apply_bulk_nodes(bstore, [bp1["id"]], "append",
+                              _sg + "\n" + FAKE_VLESS)
+    assert _r["results"][0]["ok"] and len(bp1["nodes"]) == 3
+    assert bp1["node_name"] == "美国节点", "追加不该换当前节点"
+    assert "追加 1 个" in _r["results"][0]["message"]
+    # 订阅替换:只拉一次,手动节点清掉只留订阅;token 不回显
+    _fetch_calls = []
+    def _fake_fetch(url):
+        _fetch_calls.append(url)
+        return b64
+    _r = app.apply_bulk_nodes(
+        bstore, [bp1["id"], bp2["id"]], "replace",
+        "https://sub.example.com/x?token=NEWSECRET", fetch_fn=_fake_fetch)
+    assert _r["kind"] == "subscription" and len(_fetch_calls) == 1, _r
+    assert all(x["ok"] for x in _r["results"]), _r
+    assert len(bp1["nodes"]) == 3 and all(
+        n["source"] == "subscription" for n in bp1["nodes"]), bp1["nodes"]
+    assert "NEWSECRET" not in json.dumps(_r)
+    # 订阅追加:手动节点保留
+    _r = app.apply_bulk_nodes(
+        bstore, [bp3["id"]], "append",
+        "https://sub.example.com/x?token=NEWSECRET", fetch_fn=_fake_fetch)
+    assert _r["results"][0]["ok"] and len(bp3["nodes"]) == 4
+    assert bp3["node_name"] == "美国节点"
+    # 坏输入:混粘订阅+链接、空勾选、坏方式都报错且不动配置
+    for _args in (([bp1["id"]], "replace",
+                   "https://sub.example.com/x\n" + FAKE_VLESS),
+                  ([], "replace", FAKE_VLESS),
+                  ([bp1["id"]], "覆盖", FAKE_VLESS),
+                  ([bp1["id"]], "replace", "全是废话")):
+        try:
+            app.apply_bulk_nodes(bstore, *_args)
+            raise AssertionError(f"坏批量输入应报错:{_args}")
+        except (ValueError, RuntimeError):
+            pass
+    # 运行中替换:同端口重启核心立即生效,自动切换本次暂停
+    _saved_running = dict(app._running)
+    _saved_start = app.start_core
+    _started = []
+    try:
+        app._running[bp3["id"]] = {
+            "proc": _BulkFakeProc(), "core_proc": _BulkFakeProc(),
+            "core_port": 18099, "core_config": None, "core_log": None,
+            "auto_paused": False}
+        app.start_core = lambda store, profile, node, local_port=None, **kw: (
+            _started.append((node["name"], local_port))
+            or (_BulkFakeProc(), local_port, None, None))
+        _r = app.apply_bulk_nodes(bstore, [bp3["id"]], "replace", jp)
+        assert _r["results"][0]["ok"] and _r["results"][0]["live"], _r
+        assert _started == [("日本备用", 18099)], _started
+        assert bp3["node_name"] == "日本备用"
+        assert app._running[bp3["id"]]["auto_paused"] is True
+        # 新核心起不来:回滚旧节点核心,结果报失败、配置恢复
+        def _fail_start(store, profile, node, local_port=None, **kw):
+            if node["name"] == "美国节点":
+                raise RuntimeError("假核心起不来")
+            _started.append((node["name"], local_port))
+            return (_BulkFakeProc(), local_port, None, None)
+        app.start_core = _fail_start
+        _r = app.apply_bulk_nodes(bstore, [bp3["id"]], "replace", FAKE_VLESS)
+        assert not _r["results"][0]["ok"], _r
+        assert bp3["node_name"] == "日本备用", "失败应恢复原配置"
+        assert _started[-1] == ("日本备用", 18099), "应回滚旧节点核心"
+    finally:
+        app.start_core = _saved_start
+        app._running.clear()
+        app._running.update(_saved_running)
+
     # ---- 自动切换:健康检查失败切下一个 / 手动暂停不切 / 启动选可用
     class _FakeProc:
         def poll(self):
@@ -1451,10 +1546,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.5"
+        assert call("GET", "/api/health")["version"] == "0.6.6"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.5" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.6" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
@@ -1495,6 +1590,42 @@ def main():
             raise AssertionError("密码池分发无令牌应 403")
         except Exception as e:
             assert getattr(e, "code", None) == 403, e
+        # ---- v0.6.6 一键设置节点:界面标记+接口应用+不回显+无令牌 403
+        for mark in ("dlgBulkNodes", "openBulkNodes", "bulkNodesApply",
+                     "一键设置节点", "替换现有节点", "追加为备用节点",
+                     "bulkGroupToggle"):
+            assert mark in index, f"一键设置节点界面标记缺失:{mark}"
+        _bp = call("POST", "/api/profiles",
+                   {"name": "批量接口环境", "group": "批量组"})["profile"]
+        _br = call("POST", "/api/nodes/bulk-apply",
+                   {"profile_ids": [_bp["id"]], "mode": "replace",
+                    "text": FAKE_VLESS})
+        assert _br["results"][0]["ok"] and _br["kind"] == "links", _br
+        assert FAKE_UUID not in json.dumps(_br)
+        _bp2 = [p for p in call("GET", "/api/profiles")["profiles"]
+                if p["id"] == _bp["id"]][0]
+        assert _bp2["node_name"] == "美国节点" and _bp2["has_node"]
+        for _bad in ({"profile_ids": [], "mode": "replace",
+                      "text": FAKE_VLESS},
+                     {"profile_ids": [_bp["id"]], "mode": "x",
+                      "text": FAKE_VLESS},
+                     {"profile_ids": [_bp["id"]], "mode": "replace",
+                      "text": "废话"}):
+            try:
+                call("POST", "/api/nodes/bulk-apply", _bad)
+                raise AssertionError("坏批量请求应 400")
+            except Exception as e:
+                assert getattr(e, "code", None) == 400, e
+        _reqb = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/nodes/bulk-apply",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(_reqb, timeout=5)
+            raise AssertionError("一键设置节点无令牌应 403")
+        except Exception as e:
+            assert getattr(e, "code", None) == 403, e
+        call("DELETE", f"/api/profiles/{_bp['id']}?wipe=1")
         # ---- v0.6.4 加密密码池接口:建池/错码拒绝/状态不回显/清空
         for mark in ("dlgVaultUnlock", "openVaultUnlock", "renderVaultBox",
                      "f_vault_import", "主密码+动态码", "从密码池导入",

@@ -55,7 +55,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.5"
+VERSION = "0.6.6"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -4366,6 +4366,179 @@ def refresh_subscription_recorded(store, profile, fetch_fn=None):
     return count, skipped
 
 
+def _restart_core_rollback(store, profile, entry, old_link):
+    """同端口重启核心换新节点;新节点起不来回滚旧链接。返回错误或 None。"""
+    port = entry["core_port"]
+    _stop_core(entry)
+    entry.update(core_proc=None, core_config=None, core_log=None)
+    act = active_node(profile)
+    last_err = None
+    for _ in range(3):
+        try:
+            node = parse_node_link(act["link"])
+            proc, _, config_file, log_fh = start_core(
+                store, profile, node, local_port=port)
+            entry.update(core_proc=proc, core_config=config_file,
+                         core_log=log_fh)
+            return None
+        except (RuntimeError, ValueError) as e:
+            last_err = e
+            time.sleep(0.4)
+    if old_link and old_link != act["link"]:
+        try:
+            node = parse_node_link(old_link)
+            proc, _, config_file, log_fh = start_core(
+                store, profile, node, local_port=port)
+            entry.update(core_proc=proc, core_config=config_file,
+                         core_log=log_fh)
+        except (RuntimeError, ValueError):
+            pass
+    return last_err
+
+
+def apply_bulk_nodes(store, profile_ids, mode, text, fetch_fn=None):
+    """一键设置所有环境节点(v0.6.6):粘贴节点链接(可多行)或一条订阅
+    地址,批量应用到勾选环境。mode=replace 替换现有节点(订阅模式下
+    清掉手动节点、只留订阅节点;链接模式清掉旧订阅地址),
+    mode=append 追加为备用节点(订阅模式保留手动节点、当前节点不变)。
+    订阅只拉取一次、解析校验通过才动任何环境;逐环境应用,单个失败
+    不影响其他。运行中且核心在跑的环境同端口重启核心立即生效(窗口
+    不用关,新核心起不来回滚旧节点);运行中没走核心的重启窗口生效。
+    节点链接/订阅 token 不进结果回显。返回 {results, ...}。"""
+    mode = str(mode or "").strip().lower()
+    if mode not in ("replace", "append"):
+        raise ValueError("应用方式只能是替换或追加")
+    if not isinstance(profile_ids, (list, tuple)) or not profile_ids:
+        raise ValueError("至少勾选一个环境")
+    ids = []
+    for pid in profile_ids:
+        pid = str(pid)
+        if pid not in ids:
+            ids.append(pid)
+    lines = [ln.strip() for ln in str(text or "").splitlines()
+             if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        raise ValueError("先粘贴节点链接或订阅地址")
+    is_sub = len(lines) == 1 and bool(re.match(r"^https?://", lines[0]))
+    links, bad_lines, sub_url, sub_text = [], [], "", ""
+    if is_sub:
+        sub_url = lines[0]
+        sub_text = (fetch_fn or fetch_subscription)(sub_url)
+        sub_links, _skipped = parse_subscription_text(sub_text)
+        if not sub_links:
+            raise RuntimeError("订阅里没解析到可用节点"
+                               "(只支持 vless/trojan/ss/hysteria2 链接、"
+                               "base64 列表或 Clash YAML)")
+    else:
+        if any(re.match(r"^https?://", ln) for ln in lines):
+            raise ValueError("订阅地址请单独粘贴一条,不要和节点链接混在一起")
+        seen = set()
+        for i, ln in enumerate(lines, 1):
+            if ln in seen:
+                continue
+            seen.add(ln)
+            try:
+                parse_node_link(ln)
+                links.append(ln)
+            except ValueError:
+                bad_lines.append(i)
+        if not links:
+            raise ValueError("没认出节点链接,请粘贴 vless:// / trojan:// / "
+                             "ss:// / hysteria2:// 分享链接,或一条订阅地址")
+    by_id = {p["id"]: p for p in store.get("profiles", [])}
+    results = []
+    for pid in ids:
+        profile = by_id.get(pid)
+        if not profile:
+            results.append({"id": pid, "name": pid, "ok": False,
+                            "live": False, "message": "环境不存在"})
+            continue
+        migrate_profile_nodes(profile)
+        entry = _running.get(pid)
+        running = bool(entry and entry["proc"].poll() is None)
+        had_core = bool(running and entry.get("core_proc"))
+        old_act = active_node(profile)
+        old_link = old_act["link"] if old_act else ""
+        snapshot = json.loads(json.dumps(profile))
+        try:
+            if is_sub:
+                if mode == "replace":
+                    profile["nodes"] = []
+                    profile["active_node_id"] = ""
+                    # 旧字段也要清,否则 migrate 会把旧 node_link 加回来
+                    profile["node_link"] = ""
+                    profile["node_name"] = ""
+                    profile["node_protocol"] = ""
+                profile["subscription_url"] = sub_url
+                count, skipped = refresh_subscription(
+                    store, profile, fetch_fn=lambda _u: sub_text)
+                detail = f"订阅 {count} 个节点" + (
+                    f",跳过 {skipped} 条" if skipped else "")
+            else:
+                entries = [_node_entry(ln) for ln in links]
+                if mode == "replace":
+                    profile["nodes"] = entries
+                    profile["active_node_id"] = entries[0]["id"]
+                    profile["subscription_url"] = ""
+                    profile["subscription_updated_at"] = 0
+                    detail = f"已替换为 {len(entries)} 个节点"
+                else:
+                    have = {n["link"] for n in profile["nodes"]}
+                    added = [e for e in entries if e["link"] not in have]
+                    profile["nodes"].extend(added)
+                    if not active_node(profile):
+                        profile["active_node_id"] = profile["nodes"][0]["id"]
+                    detail = (f"追加 {len(added)} 个备用节点"
+                              + (f",{len(entries) - len(added)} 个已存在跳过"
+                                 if len(added) < len(entries) else ""))
+                profile["proxy_mode"] = "node"
+                _sync_node_fields(profile)
+                save_store(store)
+            act = active_node(profile)
+            profile["last_switch"] = {
+                "at": int(time.time()),
+                "from_name": (old_act.get("name") or
+                              old_act.get("protocol")) if old_act else "",
+                "to_name": (act.get("name") or act.get("protocol")) if act else "",
+                "reason": "一键设置节点"}
+            if running and profile.get("auto_switch"):
+                entry["auto_paused"] = True  # 手动设置后本次运行不自动切走
+            save_store(store)
+            live, note = False, ""
+            if had_core and act and act["link"] != old_link:
+                err = _restart_core_rollback(store, profile, entry, old_link)
+                if err:
+                    raise RuntimeError(f"节点已保存,但核心重启失败"
+                                       f"(已回滚旧节点):{err}")
+                live, note = True, ",运行中已生效,新连接走新节点"
+            elif had_core:
+                live, note = True, ",当前节点未变,运行中继续用"
+            elif running:
+                note = ",重启这个环境窗口后生效(当前窗口启动时没走节点)"
+            else:
+                note = ",下次启动生效"
+            results.append({
+                "id": pid, "name": profile.get("name", ""), "ok": True,
+                "live": live,
+                "message": detail + note,
+                "node_count": len(profile["nodes"]),
+                "active_name": (act.get("name") or
+                                act.get("protocol")) if act else ""})
+        except Exception as e:
+            # 单个环境失败:恢复应用前配置,不影响其他环境
+            profile.clear()
+            profile.update(snapshot)
+            try:
+                save_store(store)
+            except Exception:
+                pass
+            results.append({"id": pid, "name": profile.get("name", ""),
+                            "ok": False, "live": False,
+                            "message": str(e)[:200]})
+    return {"mode": mode, "kind": "subscription" if is_sub else "links",
+            "bad_lines": bad_lines, "results": results}
+
+
 def run_due_subscription_refreshes(fetch_fn=None, now=None):
     """扫一遍到期环境逐个刷新,返回 [(环境名, 成功, 信息)]。失败静默记录。"""
     with _lock:
@@ -4857,6 +5030,14 @@ class Handler(BaseHTTPRequestHandler):
                         body.get("code", ""))})
                 else:
                     return self._send_json({"error": "not found"}, 404)
+            elif path == "/api/nodes/bulk-apply":
+                # 一键设置所有环境节点:链接/订阅批量应用,结果不回显密钥
+                with _lock:
+                    store = load_store()
+                result = apply_bulk_nodes(
+                    store, body.get("profile_ids"), body.get("mode"),
+                    body.get("text", ""))
+                self._send_json({"ok": True, **result})
             elif path == "/api/groups/action":
                 action = str(body.get("action", ""))
                 if action not in ("launch", "stop"):
@@ -5210,6 +5391,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn-ghost" onclick="tileWindows(this)">窗口平铺</button>
 <button class="btn-ghost" onclick="openSettings()">设置</button>
 <button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
+<button class="btn-ghost" onclick="openBulkNodes()">一键设置节点</button>
 <button class="btn-ghost" onclick="exportBackup()">导出备份</button>
 <button class="btn-ghost" onclick="document.getElementById('importFile').click()">导入备份</button>
 <button class="btn-ghost" onclick="clearAllCache(this)">清理全部缓存</button>
@@ -5331,6 +5513,22 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>起始网址(可选,全部环境共用)</label><input id="i_start_url" placeholder="如:hark.com">
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgImport.close()">取消</button>
 <button class="btn">导入</button></div></form></dialog>
+<dialog id="dlgBulkNodes" class="mid"><form class="form" method="dialog">
+<div class="dlg-head"><h2>一键设置节点</h2><p class="hint">把同一批节点/订阅一次应用到多个环境</p><button type="button" class="dlg-x" title="关闭" onclick="closeBulkNodes()">✕</button></div>
+<label>节点链接或订阅地址</label>
+<textarea id="bn_text" style="min-height:110px" placeholder="粘贴 vless://… 分享链接(可多行,每行一个)&#10;或粘贴一条订阅地址 https://…(自动拉全部节点)"></textarea>
+<p class="hint">粘一条 https:// 开头的是订阅地址,会拉取全部节点;粘节点链接可多行。链接含密钥,只存本机,应用完输入框自动清空。</p>
+<label>应用方式</label>
+<div class="modes">
+<label><input type="radio" name="bn_mode" value="replace" checked>替换现有节点</label>
+<label><input type="radio" name="bn_mode" value="append">追加为备用节点</label>
+</div>
+<p class="hint">替换:勾选环境的旧节点清掉,换成这批(订阅则只留订阅节点,旧订阅地址换成新的);追加:现有节点和当前使用不变,这批作备用(订阅保留手动节点)。运行中的环境应用后立即生效,不用关窗口。</p>
+<label>应用到这些环境(默认全选,可按分组勾)</label>
+<div class="nodelist" id="bnEnvs"></div>
+<div id="bnResults"></div>
+<div class="foot"><button type="button" class="btn-ghost" onclick="closeBulkNodes()">关闭</button>
+<button type="button" class="btn" id="btnBulkNodes" onclick="bulkNodesApply(this)">一键应用</button></div></form></dialog>
 <dialog id="dlgPw" class="mid"><form class="form" method="dialog">
 <div class="dlg-head"><h2>导入 Chrome 密码</h2><p class="hint" id="pwEnvName"></p><button type="button" class="dlg-x" title="关闭" onclick="dlgPw.close()">✕</button></div>
 <p class="hint" style="line-height:1.9">
@@ -5996,6 +6194,45 @@ async function importLinks(e){e.preventDefault();
     dlgImport.close();$('i_links').value='';
     toast(`导入 ${d.created} 个环境`+(d.errors.length?`,${d.errors.length} 行失败(第 ${d.errors.map(x=>x.line).join('、')} 行)`:''));
     load()}catch(err){toast(err.message)}return false}
+function openBulkNodes(){
+  const groups=[...new Set(profiles.map(p=>p.group||''))];
+  const ordered=groups.filter(g=>g).concat(groups.includes('')?['']:[]);
+  $('bnEnvs').innerHTML=profiles.length?ordered.map((g,gi)=>{
+    const items=profiles.filter(p=>(p.group||'')===g);
+    const head=(ordered.length>1||g)?`<label class="checkrow" style="font-weight:700"><input type="checkbox" class="bnGroup" data-gi="${gi}" checked onchange="bulkGroupToggle(${gi},this.checked)">${esc(g||'未分组')}(${items.length} 个)</label>`:'';
+    return head+items.map(p=>
+      `<label class="checkrow"><input type="checkbox" class="bnEnv" data-gi="${gi}" value="${p.id}" checked onchange="bulkGroupSync(${gi})">${esc(p.name)}${p.running?' · 运行中':''}${p.node_name?' · 当前 '+esc(p.node_name):''}</label>`).join('')
+  }).join(''):'<p class="hint">还没有环境,先新建环境</p>';
+  $('bnResults').innerHTML='';
+  dlgBulkNodes.showModal()}
+function bulkGroupToggle(gi,on){
+  document.querySelectorAll(`.bnEnv[data-gi="${gi}"]`).forEach(x=>x.checked=on)}
+function bulkGroupSync(gi){
+  const boxes=[...document.querySelectorAll(`.bnEnv[data-gi="${gi}"]`)];
+  const head=document.querySelector(`.bnGroup[data-gi="${gi}"]`);
+  if(head)head.checked=boxes.length&&boxes.every(x=>x.checked)}
+function closeBulkNodes(){$('bn_text').value='';dlgBulkNodes.close()}
+async function bulkNodesApply(btn){
+  const ids=[...document.querySelectorAll('.bnEnv:checked')].map(x=>x.value);
+  const text=$('bn_text').value.trim();
+  const mode=document.querySelector('input[name=bn_mode]:checked').value;
+  if(!text){toast('先粘贴节点链接或订阅地址');return}
+  if(!ids.length){toast('至少勾选一个环境');return}
+  if(mode==='replace'&&!confirm(`替换这 ${ids.length} 个环境的现有节点?\n旧节点会被清掉,运行中的环境立即换新节点(不用关窗口)。`))return;
+  btn.disabled=true;btn.textContent='应用中…';
+  $('bnResults').innerHTML='<p class="hint">应用中…(订阅要先拉取,运行中环境逐个换核心)</p>';
+  try{const d=await api('/api/nodes/bulk-apply',{method:'POST',
+      timeoutMs:120000+ids.length*30000,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({profile_ids:ids,mode,text})});
+    $('bn_text').value='';  // 链接含密钥,应用完清空输入框
+    const okN=d.results.filter(r=>r.ok).length;
+    $('bnResults').innerHTML='<div class="sect">应用结果</div>'
+      +(d.bad_lines&&d.bad_lines.length?`<p class="hint">第 ${d.bad_lines.join('、')} 行没认出,已跳过</p>`:'')
+      +d.results.map(r=>`<p class="hint">${r.ok?'✔':'✘'} ${esc(r.name)}:${esc(r.message)}</p>`).join('');
+    toast(`一键设置完成:${okN}/${d.results.length} 个环境成功`);
+  }catch(e){$('bnResults').innerHTML=`<p class="hint">应用失败:${esc(e.message)}</p>`}
+  finally{btn.disabled=false;btn.textContent='一键应用';load()}}
 function fmtBytes(n){n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;
   while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n.toFixed(0))+u[i]}
 async function copyAccount(id){const p=profiles.find(x=>x.id===id);if(!p||!p.account)return;
