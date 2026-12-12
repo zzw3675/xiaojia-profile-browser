@@ -644,6 +644,48 @@ def unit_tests():
                    "更多", "复制环境", "删除环境", "未填账号",
                    "testingIds", "openSite", "siterow"):
         assert needle in app.INDEX_HTML, needle
+    # ---- v0.6.1 清理缓存:只删缓存目录,Cookie/密码/登录态原样保留
+    _cp = {"id": "cachetest", "name": "缓存环境"}
+    _root = app.PROFILES_ROOT / "cachetest"
+    _keep = {
+        "Default/Cookies": 111, "Default/Login Data": 222,
+        "Default/Local Storage/leveldb/000003.log": 333,
+        "Default/IndexedDB/https_example.com_0.indexeddb.leveldb/000003.log": 444,
+        "Default/Bookmarks": 55,
+        "Default/Service Worker/Database/000003.log": 66,
+        "Default/Extensions/abc/1.0/manifest.json": 77,
+    }
+    _cache_files = {
+        "Default/Cache/Cache_Data/data_1": 1000,
+        "Default/Code Cache/js/index-dir/the-real-index": 2000,
+        "Default/GPUCache/data_1": 3000,
+        "Default/Service Worker/CacheStorage/abc/index.txt": 4000,
+        "Default/Service Worker/ScriptCache/def": 500,
+        "ShaderCache/data_1": 600,
+        "GrShaderCache/data_1": 700,
+        "component_crx_cache/crx.bin": 800,
+    }
+    for _rel, _size in {**_keep, **_cache_files}.items():
+        _f = _root / _rel
+        _f.parent.mkdir(parents=True, exist_ok=True)
+        _f.write_bytes(b"x" * _size)
+    _usage = app.profile_disk_usage(_cp)
+    assert _usage["cache"] == sum(_cache_files.values()), _usage
+    assert _usage["total"] == sum(_keep.values()) + sum(_cache_files.values())
+    _res = app.clear_profile_cache({"profiles": [_cp]}, _cp)
+    assert _res["method"] == "files" and _res["freed"] == sum(_cache_files.values()), _res
+    for _rel in _cache_files:
+        assert not (_root / _rel).exists(), f"缓存没清掉:{_rel}"
+    for _rel, _size in _keep.items():
+        _f = _root / _rel
+        assert _f.exists() and _f.stat().st_size == _size, f"登录态被误删:{_rel}"
+    _usage2 = app.profile_disk_usage(_cp)
+    assert _usage2["cache"] == 0 and _usage2["total"] == sum(_keep.values())
+    # 卡片占用:缓存命中直接给,界面标记在
+    assert app.public_profile(_cp)["disk"]["total"] == sum(_keep.values())
+    for needle in ("清理缓存", "清理全部缓存", "clearCache", "clearAllCache",
+                   "占用", "不清 Cookie"):
+        assert needle in app.INDEX_HTML, needle
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -1052,10 +1094,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.0"
+        assert call("GET", "/api/health")["version"] == "0.6.1"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.0" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.1" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
@@ -1075,6 +1117,36 @@ def main():
                               "password": "SECRET_PW_API"}]})
         assert _r["added"] == 1 and "SECRET_PW_API" not in json.dumps(_r)
         call("DELETE", f"/api/profiles/{_pwp['id']}?wipe=1")
+        # ---- v0.6.1 清理缓存接口:统计→确认→清理,登录态保留;全部清理
+        _cp2 = call("POST", "/api/profiles", {"name": "缓存接口环境"})["profile"]
+        _dir2 = tmp / "data" / "profiles" / _cp2["id"]
+        (_dir2 / "Default" / "Cache").mkdir(parents=True, exist_ok=True)
+        (_dir2 / "Default" / "Cache" / "big.bin").write_bytes(b"y" * 5000)
+        (_dir2 / "Default" / "Cookies").write_bytes(b"c" * 123)
+        _info = call("POST", f"/api/profiles/{_cp2['id']}/cache-info", {})
+        assert _info["cache"] == 5000 and _info["total"] == 5123, _info
+        assert _info["running"] is False
+        _clr = call("POST", f"/api/profiles/{_cp2['id']}/clear-cache", {})
+        assert _clr["freed"] == 5000 and _clr["after_cache"] == 0, _clr
+        assert (_dir2 / "Default" / "Cookies").exists()
+        assert not (_dir2 / "Default" / "Cache").exists()
+        (_dir2 / "Default" / "GPUCache").mkdir(parents=True, exist_ok=True)
+        (_dir2 / "Default" / "GPUCache" / "g.bin").write_bytes(b"g" * 700)
+        _all_info = call("POST", "/api/cache/info-all", {})
+        assert _all_info["cache"] == 700, _all_info
+        _all = call("POST", "/api/cache/clear-all", {})
+        assert _all["freed"] == 700 and all(r["ok"] for r in _all["results"]), _all
+        assert (_dir2 / "Default" / "Cookies").exists()
+        _req = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/cache/clear-all",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(_req, timeout=5)
+            raise AssertionError("清理全部缓存无令牌应 403")
+        except _uerr2.HTTPError as e:
+            assert e.code == 403
+        call("DELETE", f"/api/profiles/{_cp2['id']}?wipe=1")
         assert "__XPB_VERSION__" not in index
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
                                      method="POST", data=b"{}",

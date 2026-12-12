@@ -50,7 +50,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -667,6 +667,7 @@ def public_profile(p, running=False, store=None):
     out["subscription_auto_hours"] = int(p.get("subscription_auto_hours") or 0)
     out["subscription_last_result"] = p.get("subscription_last_result") or None
     out["traffic"] = profile_traffic(p, entry if running else None)
+    out["disk"] = profile_disk_usage_cached(p)
     out["active_node_id"] = act["id"] if act else ""
     out["has_node"] = out["proxy_mode"] == "node" and bool(act)
     out["node_name"] = act.get("name", "") if act else ""
@@ -3306,6 +3307,199 @@ def format_bytes(n):
         n /= 1024
 
 
+# ---------------------------------------------------------------- 清理缓存(v0.6.1)
+# 只清网页临时缓存,绝不清 Cookie / Login Data(密码) / Local Storage /
+# IndexedDB / Session Storage / 书签 / 扩展数据——那些是登录态。
+# 环境未运行:直接删缓存目录;运行中:走 CDP Network.clearBrowserCache
+# 让浏览器自己清 HTTP 缓存,不碰它正打开的文件,不会崩、不掉登录。
+_CACHE_DIR_NAMES = {
+    "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache",
+    "DawnWebGPUCache", "GraphiteDawnCache", "ShaderCache", "GrShaderCache",
+    "Media Cache", "Application Cache", "blob_storage",
+}
+_CACHE_ROOT_NAMES = _CACHE_DIR_NAMES | {
+    "component_crx_cache", "extensions_crx_cache",
+}
+# Service Worker 目录里只清这两处缓存,注册信息(Database)不动
+_SW_CACHE_NAMES = {"CacheStorage", "ScriptCache"}
+
+_disk_cache = {}       # profile_id -> (统计时间, {total, cache})
+_disk_computing = set()
+
+
+def _dir_size(path):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs
+                   if not os.path.islink(os.path.join(root, d))]
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def cache_paths(profile):
+    """该环境里可清的缓存目录清单(只认固定名单,不碰登录态目录)。"""
+    root = PROFILES_ROOT / profile["id"]
+    if not root.is_dir():
+        return []
+    found = []
+    for name in _CACHE_ROOT_NAMES:
+        p = root / name
+        if p.is_dir() and not p.is_symlink():
+            found.append(p)
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if child.name in _CACHE_ROOT_NAMES:
+            continue  # 上面已收,别把缓存目录当 profile 再往里找
+        for name in _CACHE_DIR_NAMES:
+            p = child / name
+            if p.is_dir() and not p.is_symlink():
+                found.append(p)
+        sw = child / "Service Worker"
+        if sw.is_dir():
+            for name in _SW_CACHE_NAMES:
+                p = sw / name
+                if p.is_dir() and not p.is_symlink():
+                    found.append(p)
+    return found
+
+
+def profile_disk_usage(profile):
+    """环境目录总占用 + 其中缓存占用(字节),同步统计并更新缓存。"""
+    root = PROFILES_ROOT / profile["id"]
+    total = _dir_size(root) if root.is_dir() else 0
+    cache = sum(_dir_size(p) for p in cache_paths(profile))
+    usage = {"total": total, "cache": cache}
+    _disk_cache[profile["id"]] = (time.time(), usage)
+    return usage
+
+
+def profile_disk_usage_cached(profile, max_age=60):
+    """给卡片轮询用:返回上次统计(没有就 None),过期了后台重算,
+    不让 5 秒一次的列表轮询被几百 MB 缓存的遍历堵住。"""
+    pid = profile["id"]
+    hit = _disk_cache.get(pid)
+    if hit and time.time() - hit[0] < max_age:
+        return hit[1]
+    if pid not in _disk_computing:
+        _disk_computing.add(pid)
+
+        def worker():
+            try:
+                profile_disk_usage(profile)
+            except Exception:
+                pass
+            finally:
+                _disk_computing.discard(pid)
+
+        threading.Thread(target=worker, daemon=True).start()
+    return hit[1] if hit else None
+
+
+def _cdp_call(ws_url, method, timeout=10):
+    sock = _cdp_connect(ws_url)
+    try:
+        sock.settimeout(timeout)
+        _ws_send_text(sock, json.dumps({"id": 1, "method": method}))
+        while True:
+            opcode, payload = _ws_recv_frame(sock)
+            if opcode == 0x8:
+                raise ConnectionError("CDP 连接被关闭")
+            if opcode != 0x1:
+                continue
+            msg = json.loads(payload.decode("utf-8", "replace"))
+            if msg.get("id") != 1:
+                continue
+            if msg.get("error"):
+                raise RuntimeError(
+                    f"{method} 失败:{msg['error'].get('message', '')}")
+            return msg.get("result") or {}
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _cdp_clear_browser_cache(debug_port):
+    """运行中清 HTTP 缓存:对任意一个页面 target 发
+    Network.clearBrowserCache(缓存是整个环境的,不分标签页)。"""
+    with urllib.request.urlopen(
+            f"http://127.0.0.1:{debug_port}/json/list", timeout=3) as r:
+        targets = json.loads(r.read())
+    page = next((t for t in targets if t.get("type") == "page"
+                 and t.get("webSocketDebuggerUrl")), None)
+    if not page:
+        raise RuntimeError("没找到可清理的页面")
+    _cdp_call(page["webSocketDebuggerUrl"], "Network.clearBrowserCache")
+
+
+def clear_profile_cache(store, profile):
+    """清一个环境的缓存,返回释放量等结果。登录态一律不动。"""
+    running = is_running(profile["id"])
+    before = profile_disk_usage(profile)
+    skipped = 0
+    if running:
+        entry = _running.get(profile["id"]) or {}
+        try:
+            _cdp_clear_browser_cache(entry.get("debug_port"))
+        except Exception as e:
+            raise RuntimeError(
+                f"运行中清理失败({e});先关掉这个环境窗口再清更彻底")
+        method = "cdp"
+        note = ("已让浏览器清理 HTTP 缓存;代码/GPU 等缓存要关掉窗口后"
+                "再清一次才彻底")
+    else:
+        root = (PROFILES_ROOT / profile["id"]).resolve()
+        for path in cache_paths(profile):
+            # 双保险:只删环境目录里面、名单上的缓存目录
+            if root not in path.resolve().parents:
+                continue
+            def _on_error(fn, p, exc):
+                nonlocal skipped
+                skipped += 1
+            shutil.rmtree(path, ignore_errors=False, onerror=_on_error)
+        method = "files"
+        note = ""
+    after = profile_disk_usage(profile)
+    return {"ok": True, "method": method, "running": running,
+            "before_total": before["total"], "before_cache": before["cache"],
+            "after_total": after["total"], "after_cache": after["cache"],
+            "freed": max(0, before["cache"] - after["cache"]),
+            "skipped": skipped, "note": note}
+
+
+def clear_all_cache(store):
+    """清理全部环境缓存,单个失败不中断,返回汇总。"""
+    results, freed = [], 0
+    for p in list(store["profiles"]):
+        try:
+            r = clear_profile_cache(store, p)
+            freed += r["freed"]
+            results.append({"id": p["id"], "name": p.get("name", ""),
+                            "ok": True, "freed": r["freed"],
+                            "running": r["running"], "note": r["note"]})
+        except (RuntimeError, ValueError) as e:
+            results.append({"id": p["id"], "name": p.get("name", ""),
+                            "ok": False, "error": str(e)})
+    return {"ok": True, "freed": freed, "results": results}
+
+
+def cache_info_all(store):
+    items, total, cache = [], 0, 0
+    for p in list(store["profiles"]):
+        usage = profile_disk_usage(p)
+        total += usage["total"]
+        cache += usage["cache"]
+        items.append({"id": p["id"], "name": p.get("name", ""),
+                      "running": is_running(p["id"]), **usage})
+    return {"ok": True, "total": total, "cache": cache, "items": items}
+
+
 # ---------------------------------------------------------------- 定时刷新订阅(v0.5.0)
 
 def subscription_refresh_due(profile, now=None):
@@ -3799,6 +3993,14 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     store = load_store()
                 self._send_json({"ok": True, **tile_windows(store)})
+            elif path == "/api/cache/info-all":
+                with _lock:
+                    store = load_store()
+                self._send_json(cache_info_all(store))
+            elif path == "/api/cache/clear-all":
+                with _lock:
+                    store = load_store()
+                self._send_json(clear_all_cache(store))
             elif path == "/api/core/download":
                 self._send_json(start_core_download())
             elif path == "/api/settings/pick-browser":
@@ -3860,7 +4062,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "route_changed": route_changed,
                                  **restarted})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|open-password-import|import-password-sites)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|open-password-import|import-password-sites|cache-info|clear-cache)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -3930,6 +4132,16 @@ class Handler(BaseHTTPRequestHandler):
                             copy_data=bool(body.get("copy_data")))
                     self._send_json({"ok": True,
                                      "profile": public_profile(new)})
+                elif action == "cache-info":
+                    usage = profile_disk_usage(profile)
+                    self._send_json({"ok": True, "running": is_running(pid),
+                                     **usage})
+                elif action == "clear-cache":
+                    result = clear_profile_cache(store, profile)
+                    self._send_json({**result,
+                                     "profile": public_profile(
+                                         profile, running=is_running(pid),
+                                         store=store)})
                 else:
                     self._send_json({"ok": True, "stopped": stop_profile(pid)})
         except (RuntimeError, ValueError) as e:
@@ -4114,6 +4326,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
 <button class="btn-ghost" onclick="exportBackup()">导出备份</button>
 <button class="btn-ghost" onclick="document.getElementById('importFile').click()">导入备份</button>
+<button class="btn-ghost" onclick="clearAllCache(this)">清理全部缓存</button>
 <input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
 <button class="btn" onclick="openForm()">＋ 新建环境</button>
 <button class="btn-exit" onclick="shutdownApp()">退出</button></div>
@@ -4310,6 +4523,7 @@ function renderProfiles(){
       ${p.last_switch?`<div>上次切换:${esc(p.last_switch.from_name||'—')} → ${esc(p.last_switch.to_name||'—')}(${esc(p.last_switch.reason||'')})</div>`:''}
       ${p.hotkey?`<span class="tag">快捷键 Ctrl+Alt+${esc(p.hotkey)}</span>`:''}
       ${p.traffic&&(p.traffic.available||p.traffic.total_up||p.traffic.total_down)?`<div>流量 本次 ↑${fmtBytes(p.traffic.session_up)} ↓${fmtBytes(p.traffic.session_down)} · 累计 ↑${fmtBytes(p.traffic.total_up)} ↓${fmtBytes(p.traffic.total_down)}</div>`:''}
+      <div>${p.disk?`占用 ${fmtBytes(p.disk.total)} · 其中缓存 ${fmtBytes(p.disk.cache)}`:'占用计算中…'}</div>
       ${p.has_subscription&&p.subscription_last_result?`<div>订阅上次刷新:${new Date(p.subscription_last_result.at*1000).toLocaleString()} ${p.subscription_last_result.ok?'✔':'✘'} ${esc(p.subscription_last_result.message||'')}${p.subscription_auto_hours?`(每${p.subscription_auto_hours}小时自动)`:''}</div>`:''}
       ${p.note?`<div>${esc(p.note)}</div>`:''}
     </div>
@@ -4328,6 +4542,7 @@ function renderProfiles(){
         ${p.has_subscription?`<button onclick="refreshSub('${p.id}',this)">刷新订阅</button>`:''}
         <button onclick="openPwImport('${p.id}')">导入 Chrome 密码</button>
         <button onclick="cloneProfile('${p.id}')">复制环境</button>
+        <button onclick="clearCache('${p.id}')">清理缓存</button>
         <button class="danger" onclick="del('${p.id}')">删除环境</button>
       </span></span>
     </div></article>`;
@@ -4398,6 +4613,38 @@ async function cloneProfile(id){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({copy_data:copyData})});
     toast('已复制为「'+d.profile.name+'」');load()}catch(e){toast(e.message)}}
+async function clearCache(id){
+  const p=profiles.find(x=>x.id===id);if(!p)return;
+  try{const info=await api(`/api/profiles/${id}/cache-info`,
+      {method:'POST',timeoutMs:60000,headers:{'Content-Type':'application/json'},body:'{}'});
+    const msg=`清理环境「${p.name}」的缓存?\n\n环境占用 ${fmtBytes(info.total)},其中缓存约 ${fmtBytes(info.cache)}。`
+      +(info.running?'\n窗口运行中:让浏览器清理 HTTP 缓存,不用关窗口;关掉窗口后再清一次更彻底。':'')
+      +'\n\n只清网页临时缓存,不清 Cookie、密码和登录态,账号不会掉。';
+    if(!confirm(msg))return;
+    const d=await api(`/api/profiles/${id}/clear-cache`,
+      {method:'POST',timeoutMs:120000,headers:{'Content-Type':'application/json'},body:'{}'});
+    toast(`已清理「${p.name}」,释放 ${fmtBytes(d.freed)}`
+      +(d.skipped?`(跳过 ${d.skipped} 个被占用文件)`:'')
+      +(d.note?'。'+d.note:''));
+  }catch(e){toast(e.message)}
+  load()}
+async function clearAllCache(btn){
+  try{btn.disabled=true;btn.textContent='统计中…';
+    const info=await api('/api/cache/info-all',
+      {method:'POST',timeoutMs:120000,headers:{'Content-Type':'application/json'},body:'{}'});
+    const running=info.items.filter(x=>x.running).length;
+    const msg=`清理全部 ${info.items.length} 个环境的缓存?\n\n总占用 ${fmtBytes(info.total)},其中缓存约 ${fmtBytes(info.cache)}。`
+      +(running?`\n有 ${running} 个窗口运行中:那些让浏览器清理 HTTP 缓存,关掉窗口后再清更彻底。`:'')
+      +'\n\n只清网页临时缓存,不清 Cookie、密码和登录态,账号不会掉。';
+    if(!confirm(msg))return;
+    btn.textContent='清理中…';
+    const d=await api('/api/cache/clear-all',
+      {method:'POST',timeoutMs:180000,headers:{'Content-Type':'application/json'},body:'{}'});
+    const bad=d.results.filter(r=>!r.ok);
+    toast(`全部清理完成,共释放 ${fmtBytes(d.freed)}`
+      +(bad.length?`;失败:${bad.map(r=>r.name).join('、')}`:''));
+  }catch(e){toast(e.message)}
+  finally{btn.disabled=false;btn.textContent='清理全部缓存';load()}}
 let pwProfileId='';
 function openPwImport(id){pwProfileId=id;
   const p=profiles.find(x=>x.id===id);
