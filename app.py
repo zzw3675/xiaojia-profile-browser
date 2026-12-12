@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.8"
+VERSION = "0.6.9"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -1914,18 +1914,130 @@ def start_core(store, profile, node, local_port=None, tag="", wait_timeout=8,
     raise RuntimeError(f"核心没起来(节点或配置可能有问题),日志看 {log_file}")
 
 
+
+def _kill_process_tree(pid, timeout=5):
+    """强杀进程树。Windows 上 proc.terminate() 只杀主进程,Chrome 的
+    渲染/GPU 子进程会残留占着环境目录;taskkill /T 连子进程一起收。
+    POSIX 发 SIGKILL 给进程本身(浏览器/核心都不是会话组长,不能 killpg
+    误伤同组进程)。"""
+    if not pid:
+        return False
+    try:
+        if sys.platform.startswith("win"):
+            kwargs = {"stdout": subprocess.DEVNULL,
+                      "stderr": subprocess.DEVNULL, "timeout": timeout}
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               **kwargs)
+            return r.returncode == 0
+        os.kill(pid, 9)
+        return True
+    except Exception:
+        return False
+
+
+def _force_kill_proc(proc, timeout=3):
+    """强杀一个 Popen 进程(连进程树)并等它退出,文件锁才释放。"""
+    if not proc or proc.poll() is not None:
+        return
+    _kill_process_tree(proc.pid)
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=timeout)
+    except Exception:
+        pass
+
+
+def _norm_win_path(value):
+    return str(value or "").replace("/", "\\").rstrip("\\").lower()
+
+
+def _path_under(path, root):
+    path, root = _norm_win_path(path), _norm_win_path(root)
+    return bool(root) and (path == root or path.startswith(root + "\\"))
+
+
+def _orphan_pids(processes, base_dir=None, data_dir=None, own_pid=None):
+    """从进程清单里挑出本工具的残留进程(纯函数,便于自检)。
+
+    只认本工具自己的:①本目录下跑的 python/pythonw/sing-box/xray
+    (可执行文件在本目录,或命令行带本目录 app.py / data/cores 配置);
+    ②命令行 --user-data-dir 指向本工具 data/profiles 的 Chrome/Edge
+    环境窗口(含子进程)。用户其他 Python/Chrome 一律不碰,自己除外。
+    管理器重启/崩溃后 _running 是空的,旧核心/旧窗口就是靠这一步收。"""
+    base = _norm_win_path(base_dir if base_dir is not None else BASE_DIR)
+    data = _norm_win_path(data_dir if data_dir is not None else DATA_DIR)
+    profiles_root = data + "\\profiles"
+    cores_dir = data + "\\cores"
+    own = own_pid if own_pid is not None else os.getpid()
+    out = []
+    for proc in processes or []:
+        try:
+            pid = int(proc.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not pid or pid == own:
+            continue
+        name = str(proc.get("Name") or "").lower()
+        exe = _norm_win_path(proc.get("ExecutablePath"))
+        cmd = _norm_win_path(proc.get("CommandLine"))
+        hit = False
+        if name in ("python.exe", "pythonw.exe", "sing-box.exe", "xray.exe"):
+            hit = (_path_under(exe, base)
+                   or (base in cmd and "app.py" in cmd)
+                   or cores_dir in cmd)
+        elif name in ("chrome.exe", "msedge.exe"):
+            hit = profiles_root in cmd
+        if hit:
+            out.append(pid)
+    return out
+
+
+def sweep_orphan_processes(timeout=12):
+    """退出时清扫本工具残留进程(旧实例核心/窗口/后端),返回杀掉的
+    PID 列表。仅 Windows(残留占文件问题出在 Windows);查不到/失败
+    静默返回,不挡退出。stop_windows.bat 保留作最后兜底。"""
+    if not sys.platform.startswith("win"):
+        return []
+    deadline = time.time() + timeout
+    try:
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
+                  "timeout": max(1, deadline - time.time())}
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-Command",
+             "Get-CimInstance Win32_Process | Select-Object ProcessId,"
+             "ParentProcessId,Name,ExecutablePath,CommandLine | "
+             "ConvertTo-Json -Compress"],
+            **kwargs)
+        processes = json.loads(r.stdout.decode("utf-8", "replace") or "[]")
+        if isinstance(processes, dict):
+            processes = [processes]
+    except Exception:
+        return []
+    killed = []
+    for pid in _orphan_pids(processes):
+        if time.time() > deadline:
+            break
+        if _kill_process_tree(pid, timeout=max(1, deadline - time.time())):
+            killed.append(pid)
+    return killed
+
+
 def _stop_core(entry):
     proc = entry.get("core_proc")
     if proc and proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=3)
+            proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+            _force_kill_proc(proc)
     if entry.get("core_log"):
         try:
             entry["core_log"].close()
@@ -2039,12 +2151,9 @@ def _cleanup_dead_entry(profile_id, entry, terminate_browser=False):
     if terminate_browser and proc and proc.poll() is None:
         try:
             proc.terminate()
-            proc.wait(timeout=3)
+            proc.wait(timeout=2)
         except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            _force_kill_proc(proc)
 
 
 def _cdp_page_count(debug_port, timeout=1.5):
@@ -3336,12 +3445,16 @@ def stop_profile(profile_id):
     if not entry:
         return False
     try:
-        with _lock:
-            _store = load_store()
-            _prof = next((x for x in _store["profiles"]
-                          if x["id"] == profile_id), None)
-            if _prof and sync_entry_traffic(_prof, entry):
-                save_store(_store)
+        # 拿锁限时:退出时别的长操作占着锁也不能把关闭拖住
+        if _lock.acquire(timeout=2):
+            try:
+                _store = load_store()
+                _prof = next((x for x in _store["profiles"]
+                              if x["id"] == profile_id), None)
+                if _prof and sync_entry_traffic(_prof, entry):
+                    save_store(_store)
+            finally:
+                _lock.release()
     except Exception:
         pass  # 流量落盘失败不挡关闭
     if entry.get("stop_event"):
@@ -3366,7 +3479,7 @@ def stop_profile(profile_id):
             if b"101" in sock.recv(4096).split(b"\r\n")[0]:
                 _ws_send_text(sock, json.dumps({"id": 1, "method": "Browser.close"}))
             sock.close()
-            proc.wait(timeout=5)
+            proc.wait(timeout=4)
             _stop_core(entry)
             return True
     except Exception:
@@ -3374,36 +3487,74 @@ def stop_profile(profile_id):
     if proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            # terminate 只杀主进程,Chrome 子进程会残留占环境目录:杀树
+            _force_kill_proc(proc)
     _stop_core(entry)
     return True
 
 
 def shutdown_all(exit_process=True):
-    """彻底退出:关所有环境窗口+核心+中继,再关后端本身。
-    关管理页/黑窗口不算退出(后台进程还占文件,覆盖不了新版),
-    必须走这里或 stop_windows.bat。exit_process 时 os._exit 兜底,
-    确保热键/订阅等后台线程不留残。"""
+    """彻底退出:并行关所有环境窗口+核心+中继,清扫残留进程,再关
+    后端本身。关管理页/黑窗口不算退出(后台进程还占文件,覆盖不了
+    新版),必须走这里或 stop_windows.bat。
+
+    v0.6.9 修退出不彻底:旧版串行逐个关(每环境最长十几秒,环境多
+    就拖很久,界面还先报「已退出」),且只关登记在册的进程——管理
+    器重启/崩溃后旧核心、旧窗口不在册,继续占 sing-box.exe/环境
+    目录,只能再跑 stop_windows.bat。现在并行关+总时限,关完按本
+    目录/data 路径清扫残留(同 bat 的过滤口径,不误杀其他程序),
+    最后 os._exit 兜底,确保热键/订阅等后台线程不留残。"""
     global _shutdown_started
     if _shutdown_started:
         return
     _shutdown_started = True
+    # 1) 并行关登记在册的环境,总时限 15 秒,不串行拖
+    threads = []
     for pid in list(_running):
-        try:
-            stop_profile(pid)
-        except Exception:
-            pass
+        t = threading.Thread(
+            target=lambda p=pid: _quiet_stop(p), daemon=True)
+        t.start()
+        threads.append(t)
+    deadline = time.time() + 15
+    for t in threads:
+        t.join(timeout=max(0, deadline - time.time()))
+    # 2) 清扫不在册的残留:旧实例核心/窗口/后端(按路径过滤)
+    try:
+        killed = sweep_orphan_processes()
+        if killed:
+            print(f"已清扫残留进程 {len(killed)} 个(PID {killed})")
+    except Exception:
+        pass
+    # 3) 关后端 HTTP 服务(限时,不让它拖住退出),释放端口
     if _server is not None:
-        try:
-            _server.shutdown()
-        except Exception:
-            pass
+        def _close_server():
+            try:
+                _server.shutdown()
+            except Exception:
+                pass
+            try:
+                _server.server_close()
+            except Exception:
+                pass
+        t = threading.Thread(target=_close_server, daemon=True)
+        t.start()
+        t.join(timeout=3)
     print("已彻底退出(环境窗口、节点核心与后端已全部关闭)")
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
     if exit_process:
         os._exit(0)
 
+
+def _quiet_stop(profile_id):
+    try:
+        stop_profile(profile_id)
+    except Exception:
+        pass
 
 def probe_existing_instance(port=None):
     """探测端口上是不是已在跑的本工具旧实例。是则返回其版本号
@@ -6430,8 +6581,18 @@ async function copyAccount(id){const p=profiles.find(x=>x.id===id);if(!p||!p.acc
     toast('账号已复制')}}
 async function shutdownApp(){
   if(!confirm('彻底退出?所有环境窗口、节点核心和管理器都会关闭。\n(升级覆盖新版前请先退出,关页面不算退出)'))return;
-  try{await api('/api/shutdown',{method:'POST'})}catch(e){}
-  document.body.innerHTML='<div style="max-width:560px;margin:18vh auto;padding:40px 32px;background:#fff;border:1px solid #e5e7eb;border-radius:20px;text-align:center;font-family:Microsoft YaHei,PingFang SC,system-ui,sans-serif"><h1 style="font-size:24px;margin-bottom:14px">已彻底退出</h1><p style="color:#6b7280;line-height:1.9">环境窗口、节点核心和管理器都已关闭,不再占文件。<br>现在可以覆盖升级新版;重新使用双击 start_windows.bat。</p></div>'}
+  const page=(title,body)=>{document.body.innerHTML='<div style="max-width:560px;margin:18vh auto;padding:40px 32px;background:#fff;border:1px solid #e5e7eb;border-radius:20px;text-align:center;font-family:Microsoft YaHei,PingFang SC,system-ui,sans-serif"><h1 style="font-size:24px;margin-bottom:14px">'+title+'</h1><p style="color:#6b7280;line-height:1.9">'+body+'</p></div>'};
+  page('正在彻底退出…','正在关闭所有环境窗口、节点核心和管理器,请稍等几秒。');
+  try{await api('/api/shutdown',{method:'POST',timeoutMs:5000})}catch(e){}
+  // 后端真退了健康检查才会连不上;连得上就还没退完,不先报喜
+  const deadline=Date.now()+40000;
+  while(Date.now()<deadline){
+    await new Promise(r=>setTimeout(r,800));
+    try{await api('/api/health',{timeoutMs:2000})}
+    catch(e){
+      page('已彻底退出','环境窗口、节点核心和管理器都已关闭,不再占文件。<br>现在可以覆盖升级新版;重新使用双击 start_windows.bat。');
+      return}}
+  page('退出还没完成','后台可能还在收尾。等半分钟刷新本页;还打得开就双击包里的 stop_windows.bat 彻底关闭。')}
 async function tileWindows(btn){btn.disabled=true;
   try{const d=await api('/api/windows/tile',{method:'POST'});toast(d.message)}
   catch(e){toast(e.message)}btn.disabled=false}

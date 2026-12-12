@@ -189,6 +189,51 @@ def unit_tests():
         {"name": "老环境改名"},
         existing={"id": "old1", "name": "老环境", "start_url": "hark.com"})
     assert _old["first_open_done"] is True, "已有环境升级不受影响"
+    # ---- v0.6.9 退出清扫残留:只认本工具自己的进程,不误杀
+    _base = r"C:\Tools\xiaojia-profile-browser"
+    _data = _base + r"\data"
+    _procs = [
+        # 本目录旧后端(不在册) -> 杀
+        {"ProcessId": 101, "Name": "python.exe",
+         "ExecutablePath": _base + r"\python\python.exe",
+         "CommandLine": f'"{_base}\\python\\python.exe" "{_base}\\app.py"'},
+        # 自己 -> 不杀
+        {"ProcessId": 999, "Name": "python.exe",
+         "ExecutablePath": _base + r"\python\python.exe",
+         "CommandLine": f'"{_base}\\app.py"'},
+        # 用户其他 Python -> 不杀
+        {"ProcessId": 102, "Name": "python.exe",
+         "ExecutablePath": r"C:\Python312\python.exe",
+         "CommandLine": r'"C:\Python312\python.exe" C:\work\mine.py'},
+        # 本目录 sing-box 核心残留 -> 杀
+        {"ProcessId": 103, "Name": "sing-box.exe",
+         "ExecutablePath": _base + r"\bin\sing-box.exe",
+         "CommandLine": f'sing-box run -c "{_data}\\cores\\x.json"'},
+        # 别处 sing-box(用户自己的)-> 不杀
+        {"ProcessId": 104, "Name": "sing-box.exe",
+         "ExecutablePath": r"D:\proxy\sing-box.exe",
+         "CommandLine": r"sing-box run -c D:\proxy\config.json"},
+        # 环境窗口(user-data-dir 在本工具 data/profiles)-> 杀
+        {"ProcessId": 105, "Name": "chrome.exe",
+         "ExecutablePath": r"C:\Program Files\Google\Chrome\chrome.exe",
+         "CommandLine": f'chrome --user-data-dir="{_data}\\profiles\\abc"'},
+        # 用户日常 Chrome -> 不杀
+        {"ProcessId": 106, "Name": "chrome.exe",
+         "ExecutablePath": r"C:\Program Files\Google\Chrome\chrome.exe",
+         "CommandLine": "chrome --profile-directory=Default"},
+        # Edge 环境窗口 -> 杀;无关进程 -> 不杀
+        {"ProcessId": 107, "Name": "msedge.exe", "ExecutablePath": "",
+         "CommandLine": f'msedge --user-data-dir="{_data}\\profiles\\def"'},
+        {"ProcessId": 108, "Name": "notepad.exe", "ExecutablePath": "",
+         "CommandLine": "notepad"},
+        {"ProcessId": "bad", "Name": "python.exe",
+         "ExecutablePath": _base + r"\python\python.exe", "CommandLine": ""},
+    ]
+    assert app._orphan_pids(_procs, base_dir=_base, data_dir=_data,
+                            own_pid=999) == [101, 103, 105, 107], \
+        app._orphan_pids(_procs, base_dir=_base, data_dir=_data, own_pid=999)
+    assert app._orphan_pids([], base_dir=_base, data_dir=_data) == []
+    assert app._orphan_pids(None, base_dir=_base, data_dir=_data) == []
 
     class _FakeProc:
         def poll(self): return None
@@ -1659,10 +1704,11 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.8"
+        assert call("GET", "/api/health")["version"] == "0.6.9"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.8" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.9" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
