@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.11"
+VERSION = "0.6.12"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -2699,10 +2699,37 @@ def _pw_feed_file_input(sess, csv_path):
         return False
 
 
+# 分发进度(v0.6.12):分发是逐环境串行长操作,界面轮询这个状态
+# 显示「第几个/共几个、正在处理哪个、已完成结果」。只含环境名和
+# 状态,绝不含密码/CSV 内容。
+_pw_distribute_lock = threading.Lock()
+_pw_progress = {"active": False, "done": False, "total": 0, "current": 0,
+                "name": "", "phase": "", "results": []}
+
+
+def pw_distribute_progress():
+    """分发进度快照(给界面轮询)。"""
+    snap = dict(_pw_progress)
+    snap["results"] = [dict(r) for r in _pw_progress["results"]]
+    return snap
+
+
+def _pw_set_progress(**kw):
+    _pw_progress.update(kw)
+
+
 def distribute_password_pool(store, csv_text, profile_ids, sites=None):
     """公用密码池:一份 CSV 分发到勾选的多个环境,逐个自动导入。
     sites 可选:前端已提取的网站+账号(不含密码),顺带生成备注行。
-    返回 {rows, results:[{id,name,status,message}]}。"""
+    返回 {rows, results:[{id,name,status,message}]}。
+
+    v0.6.12:严格串行逐个环境——打开窗口 -> 导入 -> 关闭窗口 ->
+    再开下一个,不再一口气开一堆窗口(旧版开完不关,后续环境容易
+    没导上、窗口还堆着)。原本运行中的环境导入后保持运行不关;
+    原本未运行的导入完(成功或失败)自动关闭;退半自动(manual,
+    要用户自己在窗口里选文件)的保留窗口不关,否则没法手动导入,
+    结果里会说明。单个失败跳过继续,最后汇总。解锁只做一次
+    (调用方),动态码实时性不影响逐个导入。"""
     rows = _pw_csv_validate(csv_text)
     ids = [str(x) for x in (profile_ids or [])]
     if not ids:
@@ -2711,25 +2738,36 @@ def distribute_password_pool(store, csv_text, profile_ids, sites=None):
     targets = [by_id[i] for i in ids if i in by_id]
     if not targets:
         raise ValueError("勾选的环境不存在")
+    if not _pw_distribute_lock.acquire(blocking=False):
+        raise ValueError("正在分发中,等这一轮分发完再试")
     tmp_dir = DATA_DIR / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = tmp_dir / f"pwpool-{uuid.uuid4().hex}.csv"
     results = []
+    _pw_set_progress(active=True, done=False, total=len(targets),
+                     current=0, name="", phase="准备中", results=[])
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(csv_text)
         is_edge = "edge" in browser_label(resolve_browser(store)).lower()
-        for profile in targets:
+        for idx, profile in enumerate(targets, 1):
             item = {"id": profile["id"], "name": profile["name"]}
+            was_running = False
+            opened_here = False
+            _pw_set_progress(current=idx, name=profile["name"],
+                             phase="打开环境")
             try:
+                was_running = is_running(profile["id"])
                 if is_edge:
                     # Edge 密码导入页结构不同,不自动化,开页手动选
                     open_password_import(store, profile)
+                    opened_here = not was_running
                     item.update(status="manual",
                                 message="Edge 环境:已打开导入页,请自己选源 CSV")
                 else:
-                    if is_running(profile["id"]):
+                    _pw_set_progress(phase="导入密码")
+                    if was_running:
                         entry = _running[profile["id"]]
                         req = urllib.request.Request(
                             f"http://127.0.0.1:{entry['debug_port']}"
@@ -2742,12 +2780,16 @@ def distribute_password_pool(store, csv_text, profile_ids, sites=None):
                         launch_profile(
                             store, profile,
                             start_url_override=PASSWORD_IMPORT_URL)
+                        opened_here = True
                         debug_port = _running[profile["id"]]["debug_port"]
                     status, message = _cdp_import_passwords(
                         debug_port, tmp_path)
                     item.update(status=status, message=message)
             except Exception as e:
                 item.update(status="fail", message=str(e))
+                # 启动后半路失败也算本轮打开的,下面照样关掉不留窗口
+                opened_here = opened_here or (
+                    not was_running and profile["id"] in _running)
             if sites and item["status"] in ("ok", "manual"):
                 with _lock:
                     added, _ = merge_password_sites(profile, sites)
@@ -2755,10 +2797,28 @@ def distribute_password_pool(store, csv_text, profile_ids, sites=None):
                         save_store(store)
                 if added:
                     item["message"] += f";备注新增 {added} 行"
+            # 打开下一个之前先关上一个:本轮打开且导入已结束
+            # (成功/失败)的自动关闭;原本运行中的保持运行;
+            # manual 要用户在窗口里手动选文件,保留窗口。
+            if opened_here and item["status"] != "manual":
+                _pw_set_progress(phase="关闭环境")
+                try:
+                    stop_profile(profile["id"])
+                    item["message"] += ";窗口已自动关闭"
+                except Exception:
+                    item["message"] += ";窗口没自动关上,请手动关"
+            elif opened_here and item["status"] == "manual":
+                item["message"] += ";窗口保留,请在窗口里手动导入后自己关"
+            elif was_running:
+                item["message"] += ";环境原本运行中,保持运行"
             results.append(item)
+            _pw_set_progress(results=[dict(r) for r in results])
     finally:
         _shred_file(tmp_path)
         csv_text = ""  # 内存里的明文引用尽早放掉
+        _pw_set_progress(active=False, done=True, phase="分发完成",
+                         results=[dict(r) for r in results])
+        _pw_distribute_lock.release()
     return {"rows": rows, "results": results}
 
 
@@ -3051,6 +3111,8 @@ def _vault_unlock(master_password, code, now=None):
 def distribute_from_vault(store, master_password, code, profile_ids,
                           with_sites=True, now=None):
     """解锁密码池并分发到勾选环境(复用 v0.6.2 分发流程)。"""
+    if _pw_distribute_lock.locked():
+        raise ValueError("正在分发中,等这一轮分发完再试(动态码还没用)")
     csv_text, meta, _secret, _data = _vault_unlock(
         master_password, code, now=now)
     try:
@@ -5237,6 +5299,8 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copyfileobj(fh, self.wfile)
             finally:
                 os.unlink(tmp_name)
+        elif path == "/api/password-pool/progress":
+            self._send_json({"ok": True, **pw_distribute_progress()})
         elif path == "/api/health":
             self._send_json({"ok": True, "app": APP_NAME, "version": VERSION})
         else:
@@ -5917,7 +5981,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div class="sect">一次性分发(不保存)</div>
 <p class="hint" style="line-height:1.9">
 <b>第 1 步 · 导出:</b>在日常 Chrome「设置 → 自动填充和密码 → Google 密码管理器 → 设置」点「导出密码」,保存 CSV(会要求输开机密码)。<br>
-<b>第 2 步 · 选文件:</b>点下面选刚导出的 CSV,勾选要分发的环境,点「开始分发」。工具逐个打开环境自动导入;个别环境没自动走通会打开导入页,自己点「导入密码」选源 CSV 即可。<br>
+<b>第 2 步 · 选文件:</b>点下面选刚导出的 CSV,勾选要分发的环境,点「开始分发」。工具逐个打开环境自动导入,导入完自动关窗口再开下一个(原本开着的环境不关);个别环境没自动走通会保留窗口,自己点「导入密码」选源 CSV 即可。<br>
 <b>第 3 步 · 删文件:</b>分发完<b style="color:#dc2626">立刻删除源 CSV</b>——明文,谁拿到谁就有全部密码,回收站也清掉。</p>
 <p class="hint">安全:CSV 只在本页面内存里读,分发时经本机接口写一份临时文件喂给 Chrome,分发完立即覆写删除;不存进配置、不回显。Edge 环境退半自动(开页自己选文件)。</p>
 <button type="button" class="btn-ghost" onclick="document.getElementById('pwPoolFile').click()">选择导出的 CSV</button>
@@ -5934,7 +5998,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>主密码</label><input type="password" id="vu_master" autocomplete="current-password">
 <label>2FAS 动态码(6 位)</label><input id="vu_code" inputmode="numeric" maxlength="6" placeholder="打开 2FAS 看当前码">
 <label class="checkrow"><input type="checkbox" id="vu_sites" checked>顺便生成网站+账号备注行</label>
-<p class="hint">主密码和动态码都对才解锁;同一个动态码只能用一次,输错多次会锁定 60 秒。</p>
+<p class="hint">主密码和动态码都对才解锁;同一个动态码只能用一次,输错多次会锁定 60 秒。解锁一次后逐个环境打开导入、导入完自动关窗口再开下一个,不用每个环境再输码。</p>
+<div id="vuProgress"></div>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgVaultUnlock.close()">取消</button>
 <button type="button" class="btn" id="btnVaultUnlock" onclick="vaultUnlockGo(this)">解锁并导入</button></div></form></dialog>
 <div id="toast"></div>
@@ -6229,13 +6294,27 @@ async function pwPoolPick(input){
     $('pwPoolInfo').textContent=`已选 ${file.name}:共 ${rows.length-1} 条密码`;
     $('btnPwPoolGo').disabled=false;
   }catch(e){pwPoolCsv='';toast(e.message)}}
+
+let pwProgressTimer=null;
+function pwProgressHtml(d){
+  const mark={ok:'✔',manual:'⚠ 需手动',fail:'✘'};
+  const head=d.active?`分发中:第 ${d.current}/${d.total} 个${d.name?' · '+esc(d.name):''}${d.phase?' · '+esc(d.phase):''}…`
+    :(d.done?`分发完成:共 ${d.total} 个`:'');
+  return (head?`<p class="hint"><b>${head}</b></p>`:'')
+    +(d.results||[]).map(r=>`<p class="hint">${mark[r.status]||''} ${esc(r.name)}:${esc(r.message)}</p>`).join('')}
+function startPwProgress(el){
+  stopPwProgress();
+  const tick=async()=>{try{const d=await api('/api/password-pool/progress');
+    if(el&&(d.active||d.done))el.innerHTML=pwProgressHtml(d)}catch(_){}};
+  tick();pwProgressTimer=setInterval(tick,800)}
+function stopPwProgress(){if(pwProgressTimer){clearInterval(pwProgressTimer);pwProgressTimer=null}}
 async function pwPoolDistribute(btn){
   const ids=[...document.querySelectorAll('.pwPoolEnv:checked')].map(x=>x.value);
   if(!pwPoolCsv){toast('先选导出的 CSV');return}
   if(!ids.length){toast('至少勾选一个环境');return}
-  if(!confirm(`把这份密码分发到 ${ids.length} 个环境?\n会逐个打开环境窗口自动导入,个别没走通的要自己在窗口里选源 CSV。`))return;
+  if(!confirm(`把这份密码分发到 ${ids.length} 个环境?\n会逐个打开环境自动导入,导入完自动关窗口再开下一个;个别没走通的保留窗口,自己选源 CSV。`))return;
   btn.disabled=true;btn.textContent='分发中…(逐个环境导入,别关弹窗)';
-  $('pwPoolResults').innerHTML='<p class="hint">分发中…</p>';
+  $('pwPoolResults').innerHTML='<p class="hint">分发中…</p>';startPwProgress($('pwPoolResults'));
   try{const d=await api('/api/password-pool/distribute',{method:'POST',
       timeoutMs:120000+ids.length*90000,
       headers:{'Content-Type':'application/json'},
@@ -6247,7 +6326,7 @@ async function pwPoolDistribute(btn){
       +'<p class="hint"><b style="color:#dc2626">现在立刻删除源 CSV 明文文件,回收站也清掉!</b></p>';
     toast('分发完成,记得删除源 CSV!');
   }catch(e){$('pwPoolResults').innerHTML=`<p class="hint">分发失败:${esc(e.message)}</p>`}
-  finally{pwPoolCsv='';pwPoolSiteRows=[];  // 分发完页面内存里的明文也清掉
+  finally{stopPwProgress();pwPoolCsv='';pwPoolSiteRows=[];  // 分发完页面内存里的明文也清掉
     $('pwPoolInfo').textContent='已分发,明文已从页面内存清除;要再分发重新选文件';
     btn.disabled=true;btn.textContent='开始分发';load()}}
 let vaultInfo={exists:false},vaultNewSecret='',vaultUnlockIds=[];
@@ -6319,6 +6398,7 @@ async function vaultDistribute(btn){
   const ids=[...document.querySelectorAll('.pwPoolEnv:checked')].map(x=>x.value);
   if(!ids.length){toast('至少勾选一个环境');return}
   btn.disabled=true;btn.textContent='解锁分发中…';
+  $('pwPoolResults').innerHTML='<p class="hint">解锁分发中…</p>';startPwProgress($('pwPoolResults'));
   try{const d=await api('/api/password-vault/distribute',{method:'POST',
       timeoutMs:120000+ids.length*90000,
       headers:{'Content-Type':'application/json'},
@@ -6330,7 +6410,7 @@ async function vaultDistribute(btn){
     if($('v_code'))$('v_code').value='';
     toast('分发完成');load();
   }catch(e){toast(e.message)}
-  btn.disabled=false;btn.textContent='解锁分发到勾选环境'}
+  stopPwProgress();btn.disabled=false;btn.textContent='解锁分发到勾选环境'}
 async function vaultUpdate(btn){
   if(!pwPoolCsv){toast('先在下面选新的 CSV 文件');return}
   if(!confirm('用新 CSV 更新密码池?旧内容会被覆盖。'))return;
@@ -6384,6 +6464,7 @@ function openVaultUnlock(ids){
   dlgVaultUnlock.showModal()}
 async function vaultUnlockGo(btn){
   btn.disabled=true;btn.textContent='解锁导入中…';
+  $('vuProgress').innerHTML='<p class="hint">解锁导入中…</p>';startPwProgress($('vuProgress'));
   try{const d=await api('/api/password-vault/distribute',{method:'POST',
       timeoutMs:120000+vaultUnlockIds.length*90000,
       headers:{'Content-Type':'application/json'},
@@ -6391,12 +6472,13 @@ async function vaultUnlockGo(btn){
         code:$('vu_code').value.trim(),profile_ids:vaultUnlockIds,
         with_sites:$('vu_sites').checked})});
     $('vu_master').value='';$('vu_code').value='';
-    dlgVaultUnlock.close();
     const mark={ok:'✔',manual:'⚠ 需手动',fail:'✘'};
-    toast(d.results.map(r=>(mark[r.status]||'')+r.name+':'+r.message).join(';'));
+    $('vuProgress').innerHTML='<div class="sect">导入结果</div>'
+      +d.results.map(r=>`<p class="hint">${mark[r.status]||''} ${esc(r.name)}:${esc(r.message)}</p>`).join('');
+    toast('导入完成');
     load();
-  }catch(e){toast(e.message)}
-  btn.disabled=false;btn.textContent='解锁并导入'}
+  }catch(e){toast(e.message);$('vuProgress').innerHTML=`<p class="hint">导入失败:${esc(e.message)}</p>`}
+  stopPwProgress();btn.disabled=false;btn.textContent='解锁并导入'}
 async function groupAct(group,action){
   try{const d=await api('/api/groups/action',{method:'POST',
     headers:{'Content-Type':'application/json'},

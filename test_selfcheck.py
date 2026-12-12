@@ -399,15 +399,24 @@ def unit_tests():
     _seen_tmp = {}
     _orig = {k: getattr(app, k) for k in
              ("launch_profile", "is_running", "_cdp_import_passwords",
-              "resolve_browser", "browser_label", "save_store")}
+              "resolve_browser", "browser_label", "save_store",
+              "stop_profile")}
+    _events = []
     try:
         app.resolve_browser = lambda store: "chrome"
         app.browser_label = lambda p: "Google Chrome"
         app.is_running = lambda pid: False
         app.save_store = lambda store: None
         def _fake_launch(store, profile, start_url_override=""):
+            _events.append(("launch", profile["id"]))
             app._running[profile["id"]] = {"debug_port": 1}
+        def _fake_stop(pid):
+            _events.append(("stop", pid))
+            app._running.pop(pid, None)
+            return True
+        app.stop_profile = _fake_stop
         def _fake_cdp(debug_port, csv_path, timeout=60):
+            _events.append(("import", debug_port))
             _seen_tmp["path"] = str(csv_path)
             _seen_tmp["content"] = Path(csv_path).read_text(encoding="utf-8")
             return "ok", "已自动导入"
@@ -430,6 +439,70 @@ def unit_tests():
     _dump = json.dumps(_pool_store) + json.dumps(_out)
     assert "POOL_SECRET" not in _dump, "密码绝不进配置/结果"
     assert _pool_store["profiles"][0]["sites"][-1]["account"] == "wz"
+    # v0.6.12:严格串行 打开->导入->关窗->下一个,不堆窗口
+    assert _events == [("launch", "pool1"), ("import", 1), ("stop", "pool1"),
+                       ("launch", "pool2"), ("import", 1), ("stop", "pool2")], _events
+    assert all("窗口已自动关闭" in r["message"] for r in _out["results"])
+    _prog = app.pw_distribute_progress()
+    assert _prog["done"] and not _prog["active"] and _prog["total"] == 2
+    assert len(_prog["results"]) == 2 and "POOL_SECRET" not in json.dumps(_prog)
+    # v0.6.12:原本运行中不关;manual 保留窗口;fail 关窗且跳过继续
+    _pool_store2 = {"profiles": [
+        {"id": "run1", "name": "运行中", "start_url": "hark.com"},
+        {"id": "man1", "name": "需手动", "start_url": "hark.com"},
+        {"id": "bad1", "name": "会失败", "start_url": "hark.com"},
+        {"id": "ok1", "name": "最后成功", "start_url": "hark.com"}]}
+    _events2, _cdp_calls = [], []
+    _orig2 = {k: getattr(app, k) for k in
+              ("launch_profile", "is_running", "_cdp_import_passwords",
+               "resolve_browser", "browser_label", "save_store",
+               "stop_profile")}
+    try:
+        app.resolve_browser = lambda store: "chrome"
+        app.browser_label = lambda p: "Google Chrome"
+        app.save_store = lambda store: None
+        app.is_running = lambda pid: pid == "run1"
+        app._running["run1"] = {"debug_port": 9}
+        def _launch2(store, profile, start_url_override=""):
+            _events2.append(("launch", profile["id"]))
+            app._running[profile["id"]] = {"debug_port": 2}
+        def _stop2(pid):
+            _events2.append(("stop", pid))
+            app._running.pop(pid, None)
+            return True
+        def _cdp2(debug_port, csv_path, timeout=60):
+            _cdp_calls.append(debug_port)
+            return [("ok", "已自动导入"), ("manual", "请手动导入"),
+                    ("fail", "导入失败"), ("ok", "已自动导入")][len(_cdp_calls) - 1]
+        app.launch_profile = _launch2
+        app.stop_profile = _stop2
+        app._cdp_import_passwords = _cdp2
+        # 运行中环境走 /json/new 开标签,假 urlopen 拦住真请求
+        _orig_urlopen = app.urllib.request.urlopen
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"{}"
+        app.urllib.request.urlopen = lambda req, timeout=5: _FakeResp()
+        try:
+            _out2 = app.distribute_password_pool(
+                _pool_store2, _csv, ["run1", "man1", "bad1", "ok1"])
+        finally:
+            app.urllib.request.urlopen = _orig_urlopen
+    finally:
+        for _k, _v in _orig2.items():
+            setattr(app, _k, _v)
+        for _pid in ("run1", "man1", "bad1", "ok1"):
+            app._running.pop(_pid, None)
+    assert [r["status"] for r in _out2["results"]] == ["ok", "manual", "fail", "ok"], _out2
+    # run1 不关、man1 保留、bad1/ok1 关;且关窗在开下一个之前
+    assert _events2 == [("launch", "man1"), ("launch", "bad1"), ("stop", "bad1"),
+                        ("launch", "ok1"), ("stop", "ok1")], _events2
+    assert "保持运行" in _out2["results"][0]["message"]
+    assert "窗口保留" in _out2["results"][1]["message"]
+    assert "窗口已自动关闭" in _out2["results"][2]["message"]
+    _prog2 = app.pw_distribute_progress()
+    assert _prog2["done"] and _prog2["total"] == 4 and _prog2["current"] == 4
     # ---- v0.6.4 加密密码池:主密码+动态码双重解锁
     # AEAD RFC 8439 官方向量 + TOTP RFC 6238 向量
     _k = bytes.fromhex(
@@ -1757,10 +1830,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.11"
+        assert call("GET", "/api/health")["version"] == "0.6.12"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.11" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.12" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
@@ -1783,8 +1856,13 @@ def main():
         call("DELETE", f"/api/profiles/{_pwp['id']}?wipe=1")
         # ---- v0.6.2 公用密码池:界面标记+接口校验+无令牌 403
         for mark in ("dlgPwPool", "openPwPool", "pwPoolDistribute",
-                     "公用密码池", "立刻删除源 CSV"):
+                     "公用密码池", "立刻删除源 CSV",
+                     "startPwProgress", "vuProgress",
+                     "导入完自动关窗口再开下一个"):
             assert mark in index, f"密码池界面标记缺失:{mark}"
+        # v0.6.12 分发进度接口
+        _prog_api = call("GET", "/api/password-pool/progress")
+        assert _prog_api["ok"] and "total" in _prog_api and "results" in _prog_api
         for _bad_body in ({"csv_text": "a,b\n1,2", "profile_ids": ["x"]},
                           {"csv_text": "name,url,username,password\na,b,c,d",
                            "profile_ids": []}):
