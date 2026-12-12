@@ -124,6 +124,17 @@ def unit_tests():
         _res2 = app.download_rulesets(fetch_fn=lambda url: b"<html>404</html>")
         assert not _res2["ok"]
         assert all(r["available"] for r in app.rulesets_status()), "坏下载不该毁缓存"
+        # v0.6.5:规则集更新总时限——慢 fetch 到点报错不卡死,结果有记录
+        import time as _t2
+        _t0 = _t2.time()
+        _res3 = app.download_rulesets(
+            fetch_fn=lambda url: _t2.sleep(5) or b"SRS" + b"x" * 2000,
+            deadline_s=1)
+        assert _t2.time() - _t0 < 8, "超时应尽快返回不卡死"
+        assert _res3["ok"] is False and app._ruleset_last["ok"] is False
+        assert app._ruleset_updating is False, "更新标志应复位"
+        assert "dlgSettings').open" in app.INDEX_HTML, "轮询不该覆盖设置表单"
+        assert "ruleset_last" in app.INDEX_HTML
     finally:
         app.DATA_DIR = _old_data
     assert reality["outbounds"][0]["flow"] == "xtls-rprx-vision"
@@ -188,8 +199,10 @@ def unit_tests():
          "password": "ANOTHER_SECRET"},
     ] + [{"url": f"https://s{i}.example.com", "account": "u"}
          for i in range(30)])
-    assert _added == 20 - 1, (_added, _skipped)  # 已有 1 行,上限 20
-    assert len(_pw["sites"]) == 20
+    assert _added == 32, (_added, _skipped)  # v0.6.5 导入行上限 100,不再挤手动行
+    assert len(_pw["sites"]) == 33
+    assert _pw["sites"][0]["source"] == "manual"
+    assert all(x["source"] == "import" for x in _pw["sites"][1:])
     _dump = json.dumps(_pw)
     assert "SECRET_PW" not in _dump and "ANOTHER_SECRET" not in _dump
     assert "password" not in _dump
@@ -911,6 +924,43 @@ def unit_tests():
     assert cleared["sites"] == [] and cleared["start_url"] == ""
     pub = app.public_profile(dict(multi))
     assert pub["sites"][1]["account"] == "b@example.com"
+    # ---- v0.6.5:导入行折叠/垃圾行过滤/旧数据来源识别
+    for _junk in ("https://1.2.3.4:8080/login", "http://192.168.1.1",
+                  "https://localhost:3000", "https://nas.local",
+                  "https://06e702845e112abc.example.com",
+                  "chrome://settings", "https://[::1]/x", "intranet"):
+        assert app.is_junk_site_url(_junk), _junk
+    for _ok in ("hark.com", "https://github.com", "accounts.google.com",
+                "https://mail.qq.com", "sub.domain.co.uk"):
+        assert not app.is_junk_site_url(_ok), _ok
+    _old = {"start_url": "hark.com", "account": "me@x.com", "sites": [
+        {"id": "a", "url": "hark.com", "account": "me@x.com"},
+        {"id": "b", "url": "1.2.3.4:8080", "account": "u1"},
+        {"id": "c", "url": "06e702845e112abc.com", "account": "u2"},
+        {"id": "d", "url": "github.com", "account": "wz"}]}
+    app.migrate_profile_sites(_old)
+    assert [(x["url"], x["source"]) for x in _old["sites"]] == [
+        ("hark.com", "manual"), ("github.com", "manual"),
+        ("1.2.3.4:8080", "import"), ("06e702845e112abc.com", "import")], _old["sites"]
+    assert _old["start_url"] == "hark.com"
+    _imp = {"id": "imp1", "name": "导入环境", "start_url": "hark.com",
+            "account": "me@x.com"}
+    _a, _sk = app.merge_password_sites(_imp, [
+        {"url": "https://github.com", "account": "wz"},
+        {"url": "https://10.0.0.8/admin", "account": "root"},
+        {"url": "https://localhost", "account": "dev"},
+        {"url": "https://a1b2c3d4e5f6a7b8.example.com", "account": "x"}])
+    assert (_a, _sk) == (1, 3), (_a, _sk)
+    assert _imp["sites"][-1]["source"] == "import"
+    assert _imp["start_url"] == "hark.com"  # 导入行不抢启动网址
+    # 编辑保存保留来源;手动行上限 20 与导入行分开算
+    _ed = app.sanitize_profile({"name": "编辑", "sites": [
+        {"url": "hark.com", "account": "me", "source": "manual"},
+        {"url": "github.com", "account": "wz", "source": "import"}]})
+    assert [x["source"] for x in _ed["sites"]] == ["manual", "import"]
+    _html = app.INDEX_HTML if hasattr(app, "INDEX_HTML") else ""
+    if _html:
+        assert "导入账号" in _html and "清空导入行" in _html
     # ---- v0.5.2:手动关窗状态检测——进程被外部杀掉
     sleeper = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
     fake_core = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
@@ -1401,10 +1451,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.4"
+        assert call("GET", "/api/health")["version"] == "0.6.5"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.4" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.5" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",

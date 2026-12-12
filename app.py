@@ -55,7 +55,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.4"
+VERSION = "0.6.5"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -169,6 +169,7 @@ _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
 _ruleset_lock = threading.Lock()
 _ruleset_updating = False
+_ruleset_last = None  # {at, ok, message} 上次更新结果,界面显示用
 
 
 def sanitize_domains(raw, field="域名"):
@@ -224,42 +225,81 @@ def rulesets_status():
     return out
 
 
-def _fetch_url_bytes(url, timeout=30):
-    """直连优先,失败试本机常见代理端口(Throne 2080 / Clash 7890)。"""
+def _fetch_url_bytes(url, timeout=12, deadline=None):
+    """直连优先,失败试本机常见代理端口(Throne 2080 / Clash 7890)。
+    每条路线有连接超时,整段读取有总时限——慢速滴数据也拖不死,
+    到点抛错走下一条路线/报错(v0.6.5 修规则集「更新中」卡死)。"""
     errors = []
     for route in (None, "http://127.0.0.1:2080", "http://127.0.0.1:7890"):
+        if deadline and time.time() > deadline:
+            errors.append("总时限已到")
+            break
         try:
             opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler(
                     {"http": route, "https": route} if route else {}))
             req = urllib.request.Request(
                 url, headers={"User-Agent": "xiaojia-profile-browser"})
-            with opener.open(req, timeout=timeout) as r:
-                return r.read()
+            left = timeout
+            if deadline:
+                left = max(1, min(timeout, deadline - time.time()))
+            with opener.open(req, timeout=left) as r:
+                chunks = []
+                while True:
+                    if deadline and time.time() > deadline:
+                        raise TimeoutError("下载超时")
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
         except Exception as e:
             errors.append(f"{'直连' if route is None else route}:{e}")
     raise RuntimeError("; ".join(errors))
 
 
-def download_rulesets(fetch_fn=None):
+def download_rulesets(fetch_fn=None, deadline_s=50):
     """从 sing-box 官方仓库拉 geosite-cn/geoip-cn 到 data/rules/。
-    校验 SRS 魔数才落盘;单个失败不影响另一个,旧缓存保留。"""
-    fetch = fetch_fn or _fetch_url_bytes
+    校验 SRS 魔数才落盘;单个失败不影响另一个,旧缓存保留。
+    全程总时限 deadline_s 秒,结果记 _ruleset_last 供界面显示;
+    已有更新在跑时直接返回,不并发下载。"""
+    global _ruleset_updating, _ruleset_last
+    with _ruleset_lock:
+        if _ruleset_updating:
+            return {"ok": False, "busy": True,
+                    "message": "规则集正在更新中,请稍候",
+                    "results": [], "rulesets": rulesets_status()}
+        _ruleset_updating = True
+    deadline = time.time() + deadline_s
+    fetch = fetch_fn or (lambda url: _fetch_url_bytes(url, deadline=deadline))
     results = []
-    for name, url in RULESET_URLS.items():
-        try:
-            data = fetch(url)
-            if not data.startswith(b"SRS") or len(data) < 1000:
-                raise RuntimeError("下载内容不是有效的 .srs 规则集")
-            folder = DATA_DIR / "rules"
-            folder.mkdir(parents=True, exist_ok=True)
-            tmp = folder / f"{name}.srs.tmp"
-            tmp.write_bytes(data)
-            os.replace(tmp, folder / f"{name}.srs")
-            results.append({"name": name, "ok": True, "size": len(data)})
-        except Exception as e:
-            results.append({"name": name, "ok": False, "error": str(e)[:200]})
-    return {"ok": all(r["ok"] for r in results), "results": results,
+    try:
+        for name, url in RULESET_URLS.items():
+            try:
+                if time.time() > deadline:
+                    raise TimeoutError("更新超时")
+                data = fetch(url)
+                if not data.startswith(b"SRS") or len(data) < 1000:
+                    raise RuntimeError("下载内容不是有效的 .srs 规则集")
+                folder = DATA_DIR / "rules"
+                folder.mkdir(parents=True, exist_ok=True)
+                tmp = folder / f"{name}.srs.tmp"
+                tmp.write_bytes(data)
+                os.replace(tmp, folder / f"{name}.srs")
+                results.append({"name": name, "ok": True, "size": len(data)})
+            except Exception as e:
+                results.append({"name": name, "ok": False,
+                                "error": str(e)[:200]})
+    finally:
+        with _ruleset_lock:
+            _ruleset_updating = False
+    ok = all(r["ok"] for r in results)
+    message = ("规则集已更新" if ok else
+               "更新失败,继续用本地缓存:" +
+               "; ".join(f"{r['name']} {r.get('error', '')}"
+                         for r in results if not r["ok"])[:160])
+    _ruleset_last = {"at": int(time.time()), "ok": ok, "message": message}
+    return {"ok": ok, "message": message, "results": results,
             "rulesets": rulesets_status()}
 
 
@@ -283,16 +323,13 @@ def _bypass_in_use(store):
 def maybe_update_rulesets_async(store):
     """开了国内直连且规则集过期/只有离线版时,后台自动更新;
     更新成功后重启运行中的核心让新规则生效。失败静默用缓存。"""
-    global _ruleset_updating
     if not _bypass_in_use(store) or not _rulesets_stale():
         return False
     with _ruleset_lock:
         if _ruleset_updating:
             return False
-        _ruleset_updating = True
 
     def worker():
-        global _ruleset_updating
         try:
             result = download_rulesets()
             if result["ok"]:
@@ -301,9 +338,6 @@ def maybe_update_rulesets_async(store):
                 restart_running_cores(fresh)
         except Exception:
             pass
-        finally:
-            with _ruleset_lock:
-                _ruleset_updating = False
 
     threading.Thread(target=worker, daemon=True).start()
     return True
@@ -394,32 +428,87 @@ def migrate_profile_nodes(p):
 
 
 
+SITE_MANUAL_LIMIT = 20    # 手动添加的网站行上限(卡片常显)
+SITE_IMPORT_LIMIT = 100   # 密码导入生成的备注行上限(卡片默认折叠)
+
+
+def is_junk_site_url(url):
+    """密码导入生成备注时过滤垃圾行:IP 地址、localhost、内网域名、
+    随机串域名(长十六进制/无元音的长字母数字标签)、浏览器内部页等。
+    这类行对认账号没用,只会把卡片撑乱。"""
+    u = str(url or "").strip().lower()
+    if not u:
+        return True
+    if u.startswith(("chrome://", "chrome-extension://", "about:",
+                     "file://", "data:", "javascript:", "view-source:")):
+        return True
+    host = urlparse(u if "://" in u else "//" + u).hostname or ""
+    if not host:
+        return True
+    if host in ("localhost",) or host.endswith(
+            (".localhost", ".local", ".lan", ".home", ".internal",
+             ".intranet", ".corp")):
+        return True
+    # IP 地址(v4/v6,含带端口的 1.2.3.4:8080)
+    try:
+        import ipaddress
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if len(labels) < 2 or not labels[-1].isalpha() or len(labels[-1]) < 2:
+        return True  # 无点主机名/数字结尾,不是正常网站
+    for lab in labels[:-1]:
+        if len(lab) >= 12 and all(c in "0123456789abcdef" for c in lab):
+            return True  # 长十六进制随机串,如 06e702845e112abc…
+        if len(lab) >= 16 and lab.isalnum():
+            vowels = sum(c in "aeiou" for c in lab)
+            digits = sum(c.isdigit() for c in lab)
+            if vowels <= 1 or digits >= len(lab) * 0.4:
+                return True  # 长随机串(几乎无元音或数字占比高)
+    return False
+
+
 def migrate_profile_sites(p):
-    """多网站+账号(v0.5.2):sites=[{id,url,account}]。旧版单账号
-    备注(account)+起始网址(start_url)迁移成第一个网站;start_url 与
-    account 始终同步为第一个网站,兼容启动/搜索/旧界面。返回是否改动。"""
+    """多网站+账号(v0.5.2):sites=[{id,url,account,source}]。
+    source=manual 是用户手动添加的(卡片常显);source=import 是密码
+    导入自动生成的备注行(卡片默认折叠成「导入账号 N 个」)。
+    旧数据无 source:第一个网站(启动网址)按手动,其余按特征识别——
+    IP/随机串等垃圾行标 import,正常域名暂按手动(编辑里可一键收起
+    其余行或逐行改)。手动行排前面,start_url/account 同步第一个
+    手动行(没有手动行才用第一个导入行),兼容启动/搜索。"""
     changed = False
     sites = p.get("sites")
     if not isinstance(sites, list):
         sites = []
         changed = True
     clean = []
-    for s in sites:
+    for i, s in enumerate(sites):
         if isinstance(s, dict) and str(s.get("url", "")).strip():
+            src = s.get("source")
+            if src not in ("manual", "import"):
+                src = "manual" if i == 0 or not is_junk_site_url(s["url"]) \
+                    else "import"
             clean.append({
                 "id": str(s.get("id") or uuid.uuid4().hex[:10]),
                 "url": str(s["url"]).strip()[:300],
-                "account": str(s.get("account", "")).strip()[:120]})
+                "account": str(s.get("account", "")).strip()[:120],
+                "source": src})
+    # 手动行在前、导入行在后(各自保持原顺序),并按来源分别限量
+    manual = [x for x in clean if x["source"] == "manual"][:SITE_MANUAL_LIMIT]
+    imported = [x for x in clean if x["source"] == "import"][:SITE_IMPORT_LIMIT]
+    clean = manual + imported
     if clean != sites:
         changed = True
     if not clean:
         url = str(p.get("start_url", "")).strip()
         account = str(p.get("account", "")).strip()
         if url or account:
-            clean = [{"id": uuid.uuid4().hex[:10],
-                      "url": url, "account": account}]
+            clean = [{"id": uuid.uuid4().hex[:10], "url": url,
+                      "account": account, "source": "manual"}]
             changed = True
-    p["sites"] = clean[:20]
+    p["sites"] = clean
     first = clean[0] if clean else {"url": "", "account": ""}
     if p.get("start_url") != first["url"]:
         p["start_url"] = first["url"]
@@ -502,9 +591,12 @@ def sanitize_profile(raw, existing=None):
     if isinstance(raw.get("sites"), (list, tuple)):
         p["sites"] = [{"id": str(s.get("id") or uuid.uuid4().hex[:10]),
                        "url": str(s.get("url", "")).strip()[:300],
-                       "account": str(s.get("account", "")).strip()[:120]}
+                       "account": str(s.get("account", "")).strip()[:120],
+                       "source": s.get("source")
+                       if s.get("source") in ("manual", "import")
+                       else "manual"}
                       for s in raw["sites"] if isinstance(s, dict)
-                      and str(s.get("url", "")).strip()][:20]
+                      and str(s.get("url", "")).strip()]
         if p["sites"]:
             p["start_url"] = p["sites"][0]["url"]
             p["account"] = p["sites"][0]["account"]
@@ -2039,7 +2131,8 @@ def merge_password_sites(profile, rows):
     rows 只含 url/account —— 前端解析 CSV 时只提取 name/url/username
     三列,密码列在浏览器页面里就丢弃,根本不发给后端;后端也只认
     url/account 两个字段,多传的字段一律忽略不落盘。
-    返回 (新增数, 跳过数)。sites 上限 20,超出算跳过。"""
+    生成的行标 source=import,卡片默认折叠不占地方;IP/随机串等
+    垃圾行直接过滤。返回 (新增数, 跳过数),导入行上限 100。"""
     migrate_profile_sites(profile)
     existing = {(x["url"].strip().lower(), x["account"].strip().lower())
                 for x in profile["sites"]}
@@ -2050,14 +2143,17 @@ def merge_password_sites(profile, rows):
             continue
         url = str(r.get("url", "")).strip()[:300]
         account = str(r.get("account", "")).strip()[:120]
-        if not url or (url.lower(), account.lower()) in existing:
+        if (not url or is_junk_site_url(url)
+                or (url.lower(), account.lower()) in existing):
             skipped += 1
             continue
-        if len(profile["sites"]) >= 20:
+        if sum(1 for x in profile["sites"]
+               if x.get("source") == "import") >= SITE_IMPORT_LIMIT:
             skipped += 1
             continue
         profile["sites"].append({"id": uuid.uuid4().hex[:10],
-                                  "url": url, "account": account})
+                                  "url": url, "account": account,
+                                  "source": "import"})
         existing.add((url.lower(), account.lower()))
         added += 1
     migrate_profile_sites(profile)
@@ -2609,13 +2705,13 @@ def _vault_check_master(master_password):
 
 def _vault_sites_meta(sites):
     out = []
-    for row in (sites or [])[:50]:
+    for row in (sites or [])[:200]:
         if isinstance(row, dict):
             url = str(row.get("url", "")).strip()[:200]
             account = str(row.get("account", "")).strip()[:120]
-            if url:
+            if url and not is_junk_site_url(url):
                 out.append({"url": url, "account": account})
-    return out
+    return out[:SITE_IMPORT_LIMIT]
 
 
 def _vault_build(csv_text, master_password, totp_secret, sites, created_at):
@@ -4604,6 +4700,8 @@ class Handler(BaseHTTPRequestHandler):
                              "custom_proxy_domains":
                                  store.get("custom_proxy_domains") or [],
                              "rulesets": rulesets_status(),
+                             "ruleset_updating": _ruleset_updating,
+                             "ruleset_last": _ruleset_last,
                              "vault": vault_status(),
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
         elif path == "/api/core/download":
@@ -5025,6 +5123,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .meta{color:var(--muted);font-size:12.5px;margin-top:7px;line-height:1.6;overflow-wrap:anywhere}
 .meta .tag{margin-bottom:4px}
 .sites{margin-top:7px;max-height:132px;overflow-y:auto;display:flex;flex-direction:column;gap:3px}
+.importtoggle{align-self:flex-start;background:none;border:0;padding:2px 4px;font-size:12px;color:var(--muted);cursor:pointer}
+.importtoggle:hover{color:var(--blue);text-decoration:underline}
+.srctag{flex:none;font-size:11px;color:var(--muted);background:#f1f5f9;border-radius:6px;padding:2px 7px;align-self:center}
+.siterow-form .srcbtn{flex:none;padding:6px 10px;background:#fff;border:1px solid var(--line);color:var(--muted);border-radius:10px;font-size:12.5px;white-space:nowrap}
 .siterow{display:flex;align-items:center;gap:6px;font-size:13px;line-height:1.35;background:#f8faff;border:1px solid #e8edff;border-radius:8px;padding:3px 8px}
 .siterow .site{color:var(--deep);font-weight:600;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%}
 .siterow .site:hover{text-decoration:underline}
@@ -5130,8 +5232,12 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div class="sect">网站 + 账号</div>
 <label>一个网站一行,对应账号备注;只记账号,不存密码——密码靠浏览器自带保存</label>
 <div id="siteRows"></div>
-<button type="button" class="btn-ghost" style="margin-top:8px;padding:7px 14px" onclick="addSiteRow()">＋ 添加网站</button>
-<p class="hint">第一个网站是启动时默认打开的;卡片上点网站名可打开,点复制可复制账号。</p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+<button type="button" class="btn-ghost" style="padding:7px 14px" onclick="addSiteRow()">＋ 添加网站</button>
+<button type="button" class="btn-ghost" style="padding:7px 14px" onclick="foldRestSites()" title="除第一个外,其余行都标成导入行,卡片上折叠不显示">一键收起其余行</button>
+<button type="button" class="btn-ghost" style="padding:7px 14px;color:#dc2626" onclick="clearImportedSites()">清空导入行</button>
+</div>
+<p class="hint">手动添加的行卡片上常显;密码导入生成的行标「导入」,卡片默认折叠成「导入账号 N 个」。第一个手动网站是启动时默认打开的;卡片上点网站名可打开,点复制可复制账号。</p>
 <div class="row"><div><label>快捷键(启动/聚焦;界面内可用,Windows 系统级也可用)</label>
 <select id="f_hotkey">
 <option value="">不绑</option>
@@ -5234,7 +5340,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <p class="hint">本工具不读取、不存储你的密码:导入全程在 Chrome 里完成。Edge 环境同理,在打开的页面里找导入入口。</p>
 <button type="button" class="btn" onclick="openPwPage()">打开这个环境的密码导入页</button>
 <div class="sect">可选:顺便生成网站+账号备注</div>
-<p class="hint">选同一个 CSV,工具只取网站和账号两列生成卡片备注行,<b>密码列在页面里就丢弃,不发送、不保存</b>。最多 20 行。</p>
+<p class="hint">选同一个 CSV,工具只取网站和账号两列生成卡片备注行,<b>密码列在页面里就丢弃,不发送、不保存</b>。IP/随机串等垃圾行会自动过滤,导入行卡片默认折叠。</p>
 <button type="button" class="btn-ghost" onclick="document.getElementById('pwCsvFile').click()">选择 CSV 生成备注</button>
 <input type="file" id="pwCsvFile" accept=".csv,text/csv" style="display:none" onchange="pwCsvSites(this)">
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgPw.close()">关闭</button></div></form></dialog>
@@ -5268,6 +5374,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
+let expandedImportIds=new Set();
+function toggleImportedSites(id){expandedImportIds.has(id)?expandedImportIds.delete(id):expandedImportIds.add(id);renderProfiles()}
 function toast(m){const t=$('toast');const open=document.querySelector('dialog[open]');
   (open||document.body).appendChild(t);  // 弹窗在 top layer,toast 搬进去才看得见
   t.textContent=m;t.classList.add('show');clearTimeout(t._h);
@@ -5290,18 +5398,24 @@ async function load(){
   $('browserInfo').title=$('browserInfo').textContent;
   $('browserLabelInfo').textContent=d.browser_label?('当前使用:'+d.browser_label):'';
   $('detectedInfo').textContent=d.detected.length?('自动探测到:'+d.detected.map(x=>x.name).join('、')):'没探测到浏览器,请手填路径';
-  $('s_browser_path').value=d.browser_path||'';
-  $('s_core_path').value=d.core_path||'';
-  const rm=d.route_mode||'global';
-  document.querySelectorAll('input[name=s_route_mode]').forEach(r=>r.checked=r.value===rm);
-  if(document.activeElement!==$('s_custom_direct'))
+  // 设置弹窗开着时绝不回写表单:5 秒轮询会把用户刚选还没保存的
+  // 分流模式/路径刷回旧值(v0.6.5 修「选国内直连自动跳回」)
+  if(!$('dlgSettings').open){
+    $('s_browser_path').value=d.browser_path||'';
+    $('s_core_path').value=d.core_path||'';
+    const rm=d.route_mode||'global';
+    document.querySelectorAll('input[name=s_route_mode]').forEach(r=>r.checked=r.value===rm);
     $('s_custom_direct').value=(d.custom_direct_domains||[]).join('\n');
-  if(document.activeElement!==$('s_custom_proxy'))
     $('s_custom_proxy').value=(d.custom_proxy_domains||[]).join('\n');
+  }
   $('rulesetInfo').textContent='规则集:'+(d.rulesets||[]).map(r=>r.name
     +(r.available?` ✔(${r.source==='cache'?'已更新':'包内离线版'}`
       +(r.updated_at?', '+new Date(r.updated_at*1000).toLocaleDateString():'')+')'
-      :' ✘ 缺失')).join(' · ');
+      :' ✘ 缺失')).join(' · ')
+    +(d.ruleset_updating?' · 更新中…'
+      :d.ruleset_last?` · 上次更新 ${new Date(d.ruleset_last.at*1000).toLocaleTimeString()} ${d.ruleset_last.ok?'✔':'✘ '+d.ruleset_last.message}`:'');
+  if(!d.ruleset_updating&&$('btnRuleset').disabled&&$('btnRuleset').textContent==='更新中…'){
+    $('btnRuleset').disabled=false;$('btnRuleset').textContent='立即更新分流规则集'}
   $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
     :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
   $('empty').style.display=profiles.length?'none':'block';
@@ -5321,12 +5435,19 @@ function renderProfiles(){
   const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
     <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
     <span class="pname" title="${esc(p.name)}">${esc(p.name)}</span><span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
-    ${(p.sites||[]).length?`<div class="sites">${p.sites.map(s=>`<div class="siterow">
+    ${(()=>{const manual=(p.sites||[]).filter(s=>s.source!=='import');
+      const imported=(p.sites||[]).filter(s=>s.source==='import');
+      const row=s=>`<div class="siterow">
       <span class="site" title="打开 ${esc(s.url)}" onclick="openSite('${p.id}','${s.id}')">${esc(s.url.replace(/^https?:\/\//,''))}</span>
       ${s.account?`<span class="acct" title="${esc(s.account)}">${esc(s.account)}</span><button class="copybtn" onclick="copyText('${esc(s.account)}')">复制</button>`
                  :'<span class="acct none">未填账号(编辑里填)</span>'}
-    </div>`).join('')}</div>`
-    :'<div class="sites"><div class="siterow"><span class="acct none">未填账号 · 编辑里添加网站+账号</span></div></div>'}
+    </div>`;
+      if(!manual.length&&!imported.length)
+        return '<div class="sites"><div class="siterow"><span class="acct none">未填账号 · 编辑里添加网站+账号</span></div></div>';
+      const open=expandedImportIds.has(p.id);
+      return `<div class="sites">${manual.map(row).join('')}
+      ${imported.length?`<button class="importtoggle" onclick="toggleImportedSites('${p.id}')">导入账号 ${imported.length} 个 ${open?'▾':'▸'}</button>
+      ${open?imported.map(row).join(''):''}`:''}</div>`})()}
     <div class="meta">
       ${p.has_node?`<span class="tag">节点 ${esc(p.node_protocol)}${p.node_name?' · '+esc(p.node_name):''}${(p.nodes||[]).length>1?` (共${p.nodes.length}个)`:''}</span>`
         :(p.proxy_mode==='manual'&&p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
@@ -5498,7 +5619,7 @@ async function pwCsvSites(input){
     if(!sites.length)throw new Error('CSV 里没有可用的网站行');
     const d=await api(`/api/profiles/${pwProfileId}/import-password-sites`,{method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({sites})});
-    toast(`备注已生成:新增 ${d.added} 行,跳过 ${d.skipped} 行(重复或超 20 行上限)。记得删除 CSV 明文文件!`);
+    toast(`备注已生成:新增 ${d.added} 行(卡片默认折叠),跳过 ${d.skipped} 行(重复/垃圾行/超上限)。记得删除 CSV 明文文件!`);
     dlgPw.close();load()}catch(e){toast(e.message)}}
 let pwPoolCsv='',pwPoolSiteRows=[];
 function openPwPool(){
@@ -5729,13 +5850,23 @@ async function importBackup(input){
 let removeNodeIds=new Set(),formNodes=[],formSites=[];
 function renderSiteRows(){
   $('siteRows').innerHTML=formSites.map((s,i)=>`<div class="siterow-form">
+    <span class="srctag">${s.source==='import'?'导入':'手动'}</span>
     <input placeholder="网站,如:hark.com" value="${esc(s.url)}"
       oninput="formSites[${i}].url=this.value">
     <input placeholder="账号邮箱/用户名" value="${esc(s.account)}"
       oninput="formSites[${i}].account=this.value">
+    <button type="button" class="srcbtn" title="${s.source==='import'?'改成手动行,卡片上常显':'改成导入行,卡片上折叠'}"
+      onclick="formSites[${i}].source=formSites[${i}].source==='import'?'manual':'import';renderSiteRows()">${s.source==='import'?'显示在卡片':'折叠'}</button>
     <button type="button" class="del" onclick="formSites.splice(${i},1);renderSiteRows()">删除</button>
   </div>`).join('')||'<p class="hint">还没有网站,点下面添加</p>'}
-function addSiteRow(){formSites.push({url:'',account:''});renderSiteRows()}
+function addSiteRow(){formSites.push({url:'',account:'',source:'manual'});renderSiteRows()}
+function clearImportedSites(){const n=formSites.filter(s=>s.source==='import').length;
+  if(!n){toast('没有导入行');return}
+  if(!confirm(`清空 ${n} 个导入行?手动行不受影响。`))return;
+  formSites=formSites.filter(s=>s.source!=='import');renderSiteRows()}
+function foldRestSites(){let kept=false;
+  formSites.forEach(s=>{if(s.source!=='import'){if(kept)s.source='import';kept=true}});
+  renderSiteRows();toast('其余行已标为导入行,保存后卡片上折叠')}
 function renderNodeList(){
   const box=$('nodeList');
   const rows=formNodes.filter(n=>!removeNodeIds.has(n.id));
@@ -5755,8 +5886,9 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   $('formTitle').textContent=id?'编辑环境':'新建环境';
   for(const k of['id','name','group','proxy','lang','timezone','user_agent','note'])
     $('f_'+k).value=p[k]||'';
-  formSites=(p.sites&&p.sites.length?p.sites:[{url:'',account:''}])
-    .map(s=>({id:s.id||'',url:s.url||'',account:s.account||''}));
+  formSites=(p.sites&&p.sites.length?p.sites:[{url:'',account:'',source:'manual'}])
+    .map(s=>({id:s.id||'',url:s.url||'',account:s.account||'',
+              source:s.source==='import'?'import':'manual'}));
   renderSiteRows();
   $('f_node_link').value='';  // 链接含密钥不回填,只用于新增
   $('f_subscription_url').value='';  // 订阅含 token 不回填,留空=不改
@@ -5786,7 +5918,8 @@ async function saveProfile(e){e.preventDefault();
   const body={};for(const k of['name','group','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
   body.sites=formSites.filter(s=>s.url.trim())
-    .map(s=>({id:s.id||'',url:s.url.trim(),account:s.account.trim()}));
+    .map(s=>({id:s.id||'',url:s.url.trim(),account:s.account.trim(),
+              source:s.source==='import'?'import':'manual'}));
   body.color=document.querySelector('input[name=f_color]:checked').value;
   body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
   body.node_links=$('f_node_link').value;
@@ -5851,12 +5984,11 @@ async function installShortcut(){
   catch(e){toast(e.message)}}
 async function updateRulesets(){
   const btn=$('btnRuleset');btn.disabled=true;btn.textContent='更新中…';
-  try{const d=await api('/api/rulesets/update',{method:'POST',timeoutMs:90000});
-    toast(d.ok?'规则集已更新':'规则集更新失败,继续用缓存');
+  try{const d=await api('/api/rulesets/update',{method:'POST',timeoutMs:70000});
+    toast(d.message||(d.ok?'规则集已更新':'规则集更新失败,继续用缓存'));
     if(d.errors&&d.errors.length)toast('有环境重启失败:'+d.errors.join(';'));
-    load()}
-  catch(err){toast(err.message)}
-  btn.disabled=false;btn.textContent='立即更新分流规则集'}
+  }catch(err){toast('规则集更新失败:'+err.message+'(继续用本地缓存)')}
+  finally{btn.disabled=false;btn.textContent='立即更新分流规则集';load()}}
 async function importLinks(e){e.preventDefault();
   try{const d=await api('/api/profiles/import',{method:'POST',
     headers:{'Content-Type':'application/json'},
