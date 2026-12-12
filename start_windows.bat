@@ -1,21 +1,23 @@
 @echo off
-chcp 65001 >nul
-title 小葭多账号隔离浏览器
-cd /d %~dp0
+title Xiaojia Profile Browser
+cd /d "%~dp0"
+set PYTHONUTF8=1
+if exist "%~dp0python\python.exe" set PYCMD="%~dp0python\python.exe"
+if defined PYCMD goto run
 where py >nul 2>nul
-if not errorlevel 1 (
-  echo 正在启动,管理页会自动打开。关掉这个窗口即退出管理器。
-  py -3 app.py
-  pause
-  exit /b
-)
+if not errorlevel 1 set PYCMD=py -3
+if defined PYCMD goto run
 where python >nul 2>nul
-if errorlevel 1 (
-  echo 没找到 Python,请先到 https://www.python.org/downloads/ 安装 Python 3.9+
-  echo 安装时记得勾选 "Add python.exe to PATH"
-  pause
-  exit /b 1
-)
-echo 正在启动,管理页会自动打开。关掉这个窗口即退出管理器。
-python app.py
+if not errorlevel 1 set PYCMD=python
+if defined PYCMD goto run
+echo Python not found.
+echo Please use the trial package with bundled Python,
+echo or install Python 3.9+ from https://www.python.org/downloads/
+echo and tick "Add python.exe to PATH" during install.
+pause
+exit /b 1
+:run
+echo Starting... the management page will open in your browser.
+echo Close this window to quit the manager.
+%PYCMD% app.py
 pause

@@ -9,10 +9,14 @@
 
 ## 怎么运行
 
-需要 Python 3.9+ 和本机已装的 Chrome 或 Edge。
+需要本机已装的 Chrome 或 Edge。
 
-- **Windows**:双击 `start_windows.bat`(没装 Python 会提示去 python.org 装,
-  安装时勾选 "Add python.exe to PATH")
+- **Windows 试用包(推荐)**:自带官方 embeddable Python 3.12(64 位,
+  在 `python/` 目录),不用装 Python,解压双击 `start_windows.bat` 即可。
+  启动顺序:优先包内 `python\python.exe`,其次 `py` 启动器,再次系统
+  `python`。
+- **Windows 源码运行**:需自备 Python 3.9+(python.org 安装时勾选
+  "Add python.exe to PATH"),双击 `start_windows.bat`。
 - **macOS**:双击 `start_mac.command`(首次可能要右键 → 打开)
 - **Linux**:`./start_linux.sh`
 
@@ -67,6 +71,7 @@ data/
   cores/<id>.json   节点核心临时配置(含密钥,600,关环境即删)
   cores/<id>.log    核心日志(排障用)
 bin/                (可选)放 sing-box / xray 可执行文件
+python/             (试用包自带)官方 embeddable Python,不进仓库
 ```
 
 备份 / 换机:拷走整个 `data/` 目录即可(注意里面有节点链接,别外传)。
