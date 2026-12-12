@@ -46,6 +46,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 import urllib.request
 import uuid
 import zipfile
@@ -55,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -428,6 +429,12 @@ def migrate_profile_nodes(p):
 
 
 
+def _text(v):
+    """任意 JSON 值转文本:None/列表/字典一律当空,别把 None 存成 'None'。"""
+    return v.strip() if isinstance(v, str) else (
+        str(v).strip() if isinstance(v, (int, float)) else "")
+
+
 SITE_MANUAL_LIMIT = 20    # 手动添加的网站行上限(卡片常显)
 SITE_IMPORT_LIMIT = 100   # 密码导入生成的备注行上限(卡片默认折叠)
 
@@ -485,15 +492,15 @@ def migrate_profile_sites(p):
         changed = True
     clean = []
     for i, s in enumerate(sites):
-        if isinstance(s, dict) and str(s.get("url", "")).strip():
+        if isinstance(s, dict) and _text(s.get("url")):
             src = s.get("source")
             if src not in ("manual", "import"):
                 src = "manual" if i == 0 or not is_junk_site_url(s["url"]) \
                     else "import"
             clean.append({
-                "id": str(s.get("id") or uuid.uuid4().hex[:10]),
-                "url": str(s["url"]).strip()[:300],
-                "account": str(s.get("account", "")).strip()[:120],
+                "id": _text(s.get("id")) or uuid.uuid4().hex[:10],
+                "url": _text(s.get("url"))[:300],
+                "account": _text(s.get("account"))[:120],
                 "source": src})
     # 手动行在前、导入行在后(各自保持原顺序),并按来源分别限量
     manual = [x for x in clean if x["source"] == "manual"][:SITE_MANUAL_LIMIT]
@@ -557,12 +564,39 @@ def _chmod_private(path):
 
 
 def save_store(store):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = PROFILES_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
-    _chmod_private(tmp)
-    tmp.replace(PROFILES_FILE)
-    _chmod_private(PROFILES_FILE)
+    """写 profiles.json。失败(目录没权限/文件被占用/只读)抛中文
+    RuntimeError 让接口回 JSON 错误,不能让连接直接断开——界面只会
+    显示英文 Failed to fetch,用户根本不知道卡在哪(v0.6.7 修)。"""
+    text = json.dumps(store, ensure_ascii=False, indent=2)
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = PROFILES_FILE.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        _chmod_private(tmp)
+        try:
+            tmp.replace(PROFILES_FILE)
+        except PermissionError:
+            # Windows 上目标文件被占用/只读时 replace 会拒:清只读位
+            # 重试几次,再不行直接覆写目标文件兜底
+            for _ in range(5):
+                time.sleep(0.2)
+                try:
+                    if PROFILES_FILE.exists():
+                        os.chmod(PROFILES_FILE, 0o600)
+                    tmp.replace(PROFILES_FILE)
+                    break
+                except PermissionError:
+                    continue
+            else:
+                PROFILES_FILE.write_text(text, encoding="utf-8")
+                tmp.unlink(missing_ok=True)
+        _chmod_private(PROFILES_FILE)
+    except OSError as e:
+        raise RuntimeError(
+            f"保存失败:配置文件写不进去({PROFILES_FILE})。"
+            "多半是文件夹权限不对或文件被占用——先点右上角「退出」"
+            "彻底关掉工具再重新打开;还不行检查 data 文件夹"
+            f"是不是只读。原始错误:{e}") from e
 
 
 def sanitize_profile(raw, existing=None):
@@ -589,14 +623,14 @@ def sanitize_profile(raw, existing=None):
     p["account"] = str(raw.get("account", p.get("account", ""))).strip()[:120]
     # 多网站+账号(v0.5.2):传 sites 列表整表替换;没传则由旧字段迁移
     if isinstance(raw.get("sites"), (list, tuple)):
-        p["sites"] = [{"id": str(s.get("id") or uuid.uuid4().hex[:10]),
-                       "url": str(s.get("url", "")).strip()[:300],
-                       "account": str(s.get("account", "")).strip()[:120],
+        p["sites"] = [{"id": _text(s.get("id")) or uuid.uuid4().hex[:10],
+                       "url": _text(s.get("url"))[:300],
+                       "account": _text(s.get("account"))[:120],
                        "source": s.get("source")
                        if s.get("source") in ("manual", "import")
                        else "manual"}
                       for s in raw["sites"] if isinstance(s, dict)
-                      and str(s.get("url", "")).strip()]
+                      and _text(s.get("url"))]
         if p["sites"]:
             p["start_url"] = p["sites"][0]["url"]
             p["account"] = p["sites"][0]["account"]
@@ -4827,15 +4861,49 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _read_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("请求格式不对,请刷新页面重试")
+        if n < 0 or n > 64 * 1024 * 1024:
+            raise ValueError("请求内容太大,请刷新页面重试")
         if not n:
             return {}
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
+            data = json.loads(self.rfile.read(n).decode("utf-8"))
         except Exception:
-            return {}
+            raise ValueError("请求内容损坏,请刷新页面重试")
+        if not isinstance(data, dict):
+            raise ValueError("请求格式不对,请刷新页面重试")
+        return data
+
+    def _handle_safely(self, fn):
+        """所有接口统一兜底:任何异常都回 JSON 中文错误,绝不断连接。
+        以前 PUT 只接 ValueError、GET/DELETE 不接,保存时写文件
+        失败(OSError)等异常直接把连接掐了,界面只显示英文
+        Failed to fetch(v0.6.7 修)。"""
+        try:
+            fn()
+        except (ValueError, RuntimeError) as e:
+            self._send_json_safe({"error": str(e) or "操作失败,请重试"}, 400)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # 浏览器先断开了,没人可回
+        except Exception:
+            traceback.print_exc()
+            self._send_json_safe(
+                {"error": "后台出错了,请刷新页面重试;还不行点右上角"
+                          "「退出」彻底关掉工具再重新打开"}, 500)
+
+    def _send_json_safe(self, obj, code=200):
+        try:
+            self._send_json(obj, code)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def do_GET(self):
+        self._handle_safely(self._do_GET)
+
+    def _do_GET(self):
         path = urlparse(self.path).path
         if not self._guard(api=path.startswith("/api/")):
             return
@@ -4928,6 +4996,9 @@ class Handler(BaseHTTPRequestHandler):
             os.unlink(tmp_name)
 
     def do_POST(self):
+        self._handle_safely(self._do_POST)
+
+    def _do_POST(self):
         if not self._guard(api=True):
             return
         path = urlparse(self.path).path
@@ -5209,6 +5280,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": str(e)}, 400)
 
     def do_PUT(self):
+        self._handle_safely(self._do_PUT)
+
+    def _do_PUT(self):
         if not self._guard(api=True):
             return
         m = re.match(r"^/api/profiles/([\w-]+)$", urlparse(self.path).path)
@@ -5241,6 +5315,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "环境不存在"}, 404)
 
     def do_DELETE(self):
+        self._handle_safely(self._do_DELETE)
+
+    def _do_DELETE(self):
         if not self._guard(api=True):
             return
         parsed = urlparse(self.path)
@@ -5581,9 +5658,13 @@ function toast(m){const t=$('toast');const open=document.querySelector('dialog[o
 const TOKEN='__XPB_TOKEN__';
 async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};
   const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),opt.timeoutMs||20000);
-  try{const r=await fetch(path,{...opt,signal:ctl.signal});const d=await r.json();
-    if(!r.ok)throw new Error(d.error||'出错了');return d}
-  catch(e){if(e.name==='AbortError')throw new Error('请求超时,请重试');throw e}
+  try{const r=await fetch(path,{...opt,signal:ctl.signal});
+    let d=null;try{d=await r.json()}catch(_){/* 非 JSON 响应 */}
+    if(!r.ok)throw new Error((d&&d.error)||'后台出错了,请刷新页面重试');
+    if(!d)throw new Error('后台返回异常,请刷新页面重试');return d}
+  catch(e){if(e.name==='AbortError')throw new Error('请求超时,请重试');
+    if(e instanceof TypeError)throw new Error('连不上本地服务,后台可能已退出——请重新双击 start_windows.bat 打开工具');
+    throw e}
   finally{clearTimeout(timer)}}
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const PALETTE=['#2563eb','#16a34a','#ea580c','#9333ea','#dc2626','#eab308','#92400e','#111827','#64748b'];

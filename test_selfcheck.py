@@ -1546,10 +1546,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.6"
+        assert call("GET", "/api/health")["version"] == "0.6.7"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.6" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.7" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
@@ -1730,6 +1730,57 @@ def main():
         _bat = (HERE / "install_shortcut.bat").read_bytes()
         assert all(b < 128 for b in _bat), "install_shortcut.bat 不是纯 ASCII"
         assert (HERE / "icon.ico").is_file() and (HERE / "icon.ico").stat().st_size > 1000
+        # ---- v0.6.7 保存 Failed to fetch:异常必须回 JSON 中文错误不断连
+        # 多加一行网站账号(含空行/null)保存应成功,不存 'None'
+        np = call("POST", "/api/profiles",
+                  {"name": "保存测试", "start_url": "hark.com"})["profile"]
+        _sv = call("PUT", f"/api/profiles/{np['id']}", {"sites": [
+            {"url": "hark.com", "account": "a@example.com"},
+            {"url": "", "account": ""},
+            {"url": None, "account": None},
+            {"url": "github.com", "account": None}]})
+        assert [s["url"] for s in _sv["profile"]["sites"]] == \
+            ["hark.com", "github.com"], _sv["profile"]["sites"]
+        assert _sv["profile"]["sites"][1]["account"] == ""
+        # 坏 JSON 请求体回 400 JSON,不掐连接
+        _bad = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/profiles/{np['id']}",
+            method="PUT", data=b"{not json",
+            headers={"Content-Type": "application/json",
+                     "X-XPB-Token": TOKEN})
+        try:
+            urllib.request.urlopen(_bad, timeout=5)
+            raise AssertionError("坏 JSON 应 400")
+        except _uerr2.HTTPError as e:
+            assert e.code == 400
+            assert "刷新" in json.loads(e.read())["error"]
+        # 配置文件写不进去(只读目录)保存回中文 JSON 错误,连接不断,
+        # 之后恢复可写还能正常保存
+        _data_dir = tmp / "data"
+        _pj = _data_dir / "profiles.json"
+        os.chmod(_pj, 0o444)
+        os.chmod(_data_dir, 0o555)
+        try:
+            _ro = urllib.request.Request(
+                f"http://127.0.0.1:{PORT}/api/profiles/{np['id']}",
+                method="PUT",
+                data=json.dumps({"name": "只读测试"}).encode(),
+                headers={"Content-Type": "application/json",
+                         "X-XPB-Token": TOKEN})
+            try:
+                _resp = urllib.request.urlopen(_ro, timeout=5)
+                _body = json.loads(_resp.read())
+                # root 运行会绕过只读位直接成功,也算不断连
+                assert _body.get("ok") or "保存失败" in _body.get("error", "")
+            except _uerr2.HTTPError as e:
+                assert e.code in (400, 500), e.code
+                assert "保存失败" in json.loads(e.read())["error"]
+        finally:
+            os.chmod(_data_dir, 0o755)
+            os.chmod(_pj, 0o644)
+        assert call("PUT", f"/api/profiles/{np['id']}",
+                    {"name": "恢复保存"})["ok"]
+        assert "连不上本地服务" in index and "Failed to fetch" not in index
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
                                      method="POST", data=b"{}",
                                      headers={"Content-Type": "application/json"})
