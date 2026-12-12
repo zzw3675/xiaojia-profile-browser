@@ -1259,10 +1259,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.2"
+        assert call("GET", "/api/health")["version"] == "0.6.3"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.2" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.3" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
@@ -1334,6 +1334,20 @@ def main():
             assert e.code == 403
         call("DELETE", f"/api/profiles/{_cp2['id']}?wipe=1")
         assert "__XPB_VERSION__" not in index
+        # ---- v0.6.3 一键加到开始菜单:界面标记+无令牌 403+bat 纯 ASCII+图标在位
+        assert "installShortcut" in index and "加到开始菜单" in index
+        _req2 = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/settings/install-shortcut",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(_req2, timeout=5)
+            raise AssertionError("加快捷方式无令牌应 403")
+        except _uerr2.HTTPError as e:
+            assert e.code == 403
+        _bat = (HERE / "install_shortcut.bat").read_bytes()
+        assert all(b < 128 for b in _bat), "install_shortcut.bat 不是纯 ASCII"
+        assert (HERE / "icon.ico").is_file() and (HERE / "icon.ico").stat().st_size > 1000
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
                                      method="POST", data=b"{}",
                                      headers={"Content-Type": "application/json"})

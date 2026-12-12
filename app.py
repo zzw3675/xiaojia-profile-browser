@@ -50,7 +50,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -807,6 +807,35 @@ def pick_browser_file():
             proc = subprocess.run(cmd, capture_output=True, timeout=300)
             return proc.stdout.decode("utf-8", "replace").strip()
     raise RuntimeError("这台机器没有可用的文件选择对话框,请手动填浏览器路径")
+
+
+def install_shortcut():
+    """把「小葭多账号隔离浏览器」快捷方式加到开始菜单和桌面(仅 Windows)。
+    指向 start_windows.bat,工作目录=工具目录,带 icon.ico,窗口最小化启动。
+    与包内 install_shortcut.bat 同一逻辑;路径经环境变量传入防注入。"""
+    if not sys.platform.startswith("win"):
+        raise RuntimeError("只有 Windows 能加开始菜单快捷方式")
+    out = _run_powershell(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "$dir=$env:XPB_DIR.TrimEnd('\\');"
+        "$name=-join (@(0x5C0F,0x846D,0x591A,0x8D26,0x53F7,0x9694,0x79BB,"
+        "0x6D4F,0x89C8,0x5668) | ForEach-Object { [char]$_ });"
+        "$ws=New-Object -ComObject WScript.Shell;"
+        "foreach($t in @([Environment]::GetFolderPath('Programs'),"
+        "[Environment]::GetFolderPath('Desktop'))){"
+        "$lnk=Join-Path $t ($name+'.lnk');"
+        "$s=$ws.CreateShortcut($lnk);"
+        "$s.TargetPath=Join-Path $dir 'start_windows.bat';"
+        "$s.WorkingDirectory=$dir;"
+        "$s.IconLocation=(Join-Path $dir 'icon.ico')+',0';"
+        "$s.WindowStyle=7;"
+        "$s.Description='Xiaojia Profile Browser';"
+        "$s.Save();Write-Output $lnk}",
+        {"XPB_DIR": str(BASE_DIR)}, timeout=30)
+    created = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not created:
+        raise RuntimeError("创建快捷方式失败,请双击包里的 install_shortcut.bat 试试")
+    return created
 
 
 # ---------------------------------------------------------------- 节点链接解析
@@ -4374,6 +4403,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "cancelled": False,
                                  "browser_path": target,
                                  "browser_label": browser_label(target)})
+            elif path == "/api/settings/install-shortcut":
+                created = install_shortcut()
+                self._send_json({"ok": True, "created": created,
+                                 "message": "已加到开始菜单和桌面,打开开始菜单搜「小葭」就能启动"})
             elif path == "/api/rulesets/update":
                 result = download_rulesets()
                 restarted = {"restarted": 0, "errors": []}
@@ -4784,6 +4817,9 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <textarea id="s_custom_direct" placeholder="如:example.cn&#10;mycompany.com"></textarea>
 <label>自定义走节点域名(一行一个,优先级最高)</label>
 <textarea id="s_custom_proxy" placeholder="如:google.com&#10;youtube.com"></textarea>
+<div class="sect">快捷方式</div>
+<button type="button" class="btn-ghost" onclick="installShortcut()">加到开始菜单和桌面</button>
+<p class="hint">点一下把「小葭多账号隔离浏览器」加到开始菜单和桌面,以后不用打开文件夹点 start。也可以双击包里的 install_shortcut.bat。</p>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgSettings.close()">取消</button>
 <button class="btn">保存</button></div></form></dialog>
 
@@ -5248,6 +5284,9 @@ async function saveSettings(e){e.preventDefault();
   toast('已保存'+(d.restarted?`,${d.restarted} 个运行中环境已切换分流`:'')
     +(d.errors&&d.errors.length?'，有环境切换失败:'+d.errors.join(';'):''));
   load()}catch(err){toast(err.message)}return false}
+async function installShortcut(){
+  try{const d=await api('/api/settings/install-shortcut',{method:'POST'});toast(d.message)}
+  catch(e){toast(e.message)}}
 async function updateRulesets(){
   const btn=$('btnRuleset');btn.disabled=true;btn.textContent='更新中…';
   try{const d=await api('/api/rulesets/update',{method:'POST',timeoutMs:90000});
