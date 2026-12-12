@@ -15,10 +15,10 @@
 只用 Python 标准库,免装依赖。Python 3.9+ 即可。
 """
 import base64
-import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -42,9 +42,11 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("XPB_DATA_DIR", BASE_DIR / "data"))
 PROFILES_FILE = DATA_DIR / "profiles.json"
 PROFILES_ROOT = DATA_DIR / "profiles"
+# 每次启动随机生成,只注入本机管理页;防任意网页跨站调用本地接口(CSRF/DNS rebinding)
+API_TOKEN = os.environ.get("XPB_TOKEN") or secrets.token_urlsafe(32)
 
 _lock = threading.Lock()
-_running = {}  # profile_id -> subprocess.Popen
+_running = {}  # profile_id -> (subprocess.Popen, debug_port)
 
 
 # ---------------------------------------------------------------- 数据层
@@ -142,11 +144,14 @@ def resolve_browser(store):
 
 
 # ---------------------------------------------------------------- 启动命令
-def debug_port_for(profile_id):
-    return 19200 + (int(hashlib.md5(profile_id.encode()).hexdigest()[:4], 16) % 500)
+def alloc_debug_port():
+    """找一个空闲的本机端口给 CDP,避免多环境端口撞车。"""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
-def build_command(browser_path, profile):
+def build_command(browser_path, profile, debug_port):
     """拼启动命令(纯函数,方便自检)。"""
     user_data_dir = PROFILES_ROOT / profile["id"]
     cmd = [
@@ -154,7 +159,7 @@ def build_command(browser_path, profile):
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
         "--no-default-browser-check",
-        f"--remote-debugging-port={debug_port_for(profile['id'])}",
+        f"--remote-debugging-port={debug_port}",
         "--remote-debugging-address=127.0.0.1",
     ]
     proxy = profile.get("proxy", "")
@@ -175,8 +180,8 @@ def build_command(browser_path, profile):
 
 
 def is_running(profile_id):
-    proc = _running.get(profile_id)
-    return bool(proc and proc.poll() is None)
+    entry = _running.get(profile_id)
+    return bool(entry and entry[0].poll() is None)
 
 
 def launch_profile(store, profile):
@@ -186,27 +191,51 @@ def launch_profile(store, profile):
     if is_running(profile["id"]):
         raise RuntimeError("这个环境已经在运行了")
     (PROFILES_ROOT / profile["id"]).mkdir(parents=True, exist_ok=True)
-    cmd = build_command(browser, profile)
+    debug_port = alloc_debug_port()
+    cmd = build_command(browser, profile, debug_port)
     kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     proc = subprocess.Popen(cmd, **kwargs)
-    _running[profile["id"]] = proc
+    _running[profile["id"]] = (proc, debug_port)
     if profile.get("timezone"):
-        threading.Thread(target=apply_timezone, args=(profile,), daemon=True).start()
+        threading.Thread(target=apply_timezone, args=(profile, debug_port), daemon=True).start()
     return cmd
 
 
 def stop_profile(profile_id):
-    proc = _running.pop(profile_id, None)
-    if proc and proc.poll() is None:
+    entry = _running.pop(profile_id, None)
+    if not entry:
+        return False
+    proc, debug_port = entry
+    if proc.poll() is not None:
+        return False
+    # 先试 CDP Browser.close 优雅退出(保住登录态落盘),不行再 terminate
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json/version", timeout=2) as r:
+            ws_url = json.loads(r.read()).get("webSocketDebuggerUrl", "")
+        m = re.match(r"ws://([^:/]+):(\d+)(/.*)", ws_url)
+        if m:
+            host, wport, path = m.group(1), int(m.group(2)), m.group(3)
+            sock = socket.create_connection((host, wport), timeout=3)
+            key = base64.b64encode(os.urandom(16)).decode()
+            sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{wport}\r\n"
+                          f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                          f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+            if b"101" in sock.recv(4096).split(b"\r\n")[0]:
+                _ws_send_text(sock, json.dumps({"id": 1, "method": "Browser.close"}))
+            sock.close()
+            proc.wait(timeout=5)
+            return True
+    except Exception:
+        pass
+    if proc.poll() is None:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-        return True
-    return False
+    return True
 
 
 # ---------------------------------------------------------------- 时区(CDP)
@@ -228,10 +257,9 @@ def _ws_send_text(sock, text):
     sock.sendall(bytes(header) + masked)
 
 
-def apply_timezone(profile):
+def apply_timezone(profile, port):
     """通过 CDP Emulation.setTimezoneOverride 设置时区(尽力而为,失败不阻塞)。
     注意:只对设置之后新开的页面/标签稳定生效,已打开页面需刷新。"""
-    port = debug_port_for(profile["id"])
     tz = profile["timezone"]
     deadline = time.time() + 15
     targets = []
@@ -282,6 +310,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _guard(self, api=False):
+        """只认本机 Host/Origin;API 还须带管理页注入的随机令牌。
+        挡住任意网页跨站调用本地接口(改浏览器路径/启动环境等)。"""
+        host = (self.headers.get("Host") or "").lower()
+        if host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+            self._send_json({"error": "forbidden host"}, 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin.lower() not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            self._send_json({"error": "forbidden origin"}, 403)
+            return False
+        if api and not secrets.compare_digest(self.headers.get("X-XPB-Token") or "", API_TOKEN):
+            self._send_json({"error": "forbidden"}, 403)
+            return False
+        return True
+
     def _read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         if not n:
@@ -293,8 +337,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if not self._guard(api=path.startswith("/api/")):
+            return
         if path == "/" or path == "/index.html":
-            body = INDEX_HTML.encode("utf-8")
+            body = INDEX_HTML.replace("__XPB_TOKEN__", API_TOKEN).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -313,6 +359,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not self._guard(api=True):
+            return
         path = urlparse(self.path).path
         body = self._read_json()
         try:
@@ -341,14 +389,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not profile:
                     return self._send_json({"error": "环境不存在"}, 404)
                 if action == "launch":
-                    cmd = launch_profile(store, profile)
-                    self._send_json({"ok": True, "command": cmd})
+                    launch_profile(store, profile)
+                    self._send_json({"ok": True})
                 else:
                     self._send_json({"ok": True, "stopped": stop_profile(pid)})
         except RuntimeError as e:
             self._send_json({"error": str(e)}, 400)
 
     def do_PUT(self):
+        if not self._guard(api=True):
+            return
         m = re.match(r"^/api/profiles/([\w-]+)$", urlparse(self.path).path)
         if not m:
             return self._send_json({"error": "not found"}, 404)
@@ -363,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "环境不存在"}, 404)
 
     def do_DELETE(self):
+        if not self._guard(api=True):
+            return
         parsed = urlparse(self.path)
         m = re.match(r"^/api/profiles/([\w-]+)$", parsed.path)
         if not m:
@@ -454,7 +506,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <script>
 const $=id=>document.getElementById(id);let profiles=[];
 function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
-async function api(path,opt){const r=await fetch(path,opt);const d=await r.json();if(!r.ok)throw new Error(d.error||'出错了');return d}
+const TOKEN='__XPB_TOKEN__';
+async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};const r=await fetch(path,opt);const d=await r.json();if(!r.ok)throw new Error(d.error||'出错了');return d}
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){
   const d=await api('/api/profiles');profiles=d.profiles;
@@ -468,7 +521,7 @@ async function load(){
     ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
     <div class="meta">
       ${p.start_url?`<span class="tag">${esc(p.start_url)}</span>`:''}
-      ${p.proxy?`<span class="tag">代理 ${esc(p.proxy)}</span>`:'<span class="tag">直连</span>'}
+      ${p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>'}
       ${p.lang?`<span class="tag">${esc(p.lang)}</span>`:''}${p.timezone?`<span class="tag">${esc(p.timezone)}</span>`:''}
       ${p.note?`<div>${esc(p.note)}</div>`:''}
     </div>

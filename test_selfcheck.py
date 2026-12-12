@@ -13,13 +13,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PORT = "18799"
+TOKEN = "test-token-123"
 
 
 def call(method, path, body=None):
     req = urllib.request.Request(
         f"http://127.0.0.1:{PORT}{path}", method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"})
+        headers={"Content-Type": "application/json", "X-XPB-Token": TOKEN})
     with urllib.request.urlopen(req, timeout=5) as r:
         return json.loads(r.read())
 
@@ -31,7 +32,7 @@ def main():
     fake.write_text('#!/bin/sh\necho "$@" > "$(dirname "$0")/args.txt"\nsleep 30\n')
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
 
-    env = dict(os.environ, XPB_PORT=PORT, XPB_DATA_DIR=str(tmp / "data"),
+    env = dict(os.environ, XPB_PORT=PORT, XPB_TOKEN=TOKEN, XPB_DATA_DIR=str(tmp / "data"),
                XPB_NO_BROWSER="1")
     server = subprocess.Popen([sys.executable, str(HERE / "app.py")], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -53,17 +54,15 @@ def main():
         assert (tmp / "data" / "profiles" / p["id"]).is_dir(), "隔离目录没建"
 
         out = call("POST", f"/api/profiles/{p['id']}/launch", {})
-        cmd = " ".join(out["command"])
+        assert "command" not in out, "接口不该回显启动命令(可能含代理密码)"
+        time.sleep(0.5)
+        args = (tmp / "args.txt").read_text()
         for needle in [f"--user-data-dir={tmp}/data/profiles/{p['id']}",
                        "--proxy-server=socks5://127.0.0.1:1080",
                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                        "--lang=en-US", "--user-agent=TestUA/1.0",
                        "https://example.com"]:
-            assert needle in cmd, f"命令缺 {needle}: {cmd}"
-
-        time.sleep(0.5)
-        args = (tmp / "args.txt").read_text()
-        assert "--user-data-dir=" in args, "假浏览器没收到参数"
+            assert needle in args, f"命令缺 {needle}: {args}"
         listing = call("GET", "/api/profiles")["profiles"]
         assert listing[0]["running"] is True, "运行状态不对"
 
@@ -76,6 +75,20 @@ def main():
         call("DELETE", f"/api/profiles/{p['id']}?wipe=1")
         assert call("GET", "/api/profiles")["profiles"] == []
         assert not (tmp / "data" / "profiles" / p["id"]).exists()
+        # 安全:无令牌 / 坏 Origin / 坏 Host 都必须 403(防任意网页跨站调用)
+        import urllib.error
+        def raw(headers):
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/profiles",
+                                         method="POST", data=b"{}",
+                                         headers={"Content-Type": "application/json", **headers})
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                return 200
+            except urllib.error.HTTPError as e:
+                return e.code
+        assert raw({}) == 403, "无令牌应 403"
+        assert raw({"X-XPB-Token": TOKEN, "Origin": "https://evil.example"}) == 403, "坏 Origin 应 403"
+        assert raw({"X-XPB-Token": TOKEN, "Host": "evil.example"}) == 403, "坏 Host 应 403"
         print("自检全部通过 ✔")
     finally:
         server.terminate()
