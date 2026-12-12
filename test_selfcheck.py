@@ -65,6 +65,67 @@ def unit_tests():
             assert xcfg["inbounds"][0]["listen"] == "127.0.0.1"
     reality = app.build_singbox_config(app.parse_node_link(FAKE_VLESS), 10801)
     assert reality["outbounds"][0]["tls"]["reality"]["public_key"] == "FAKEPBK"
+    # ---- v0.6.0 分流:三种模式 + 自定义规则优先 + DNS 分流
+    _node = app.parse_node_link(FAKE_VLESS)
+    _g = app.build_singbox_config(_node, 10801, "global")
+    assert _g["route"]["final"] == "proxy" and "rules" not in _g["route"]
+    assert "dns" not in _g, "纯全局不该带 DNS 分流(保持旧行为)"
+    _b = app.build_singbox_config(
+        _node, 10801, "bypass_cn", ["mycompany.com"], ["google.com"],
+        ruleset_paths={"geosite-cn": "/tmp/geosite-cn.srs",
+                       "geoip-cn": "/tmp/geoip-cn.srs"})
+    assert _b["route"]["final"] == "proxy"
+    _outs = [r.get("outbound") for r in _b["route"]["rules"]]
+    # 自定义走节点最先,其次自定义直连,再默认规则集/兜底
+    assert _outs[1] == "proxy" and _outs[2] == "direct", _b["route"]["rules"]
+    assert _b["route"]["rules"][1]["domain_suffix"] == ["google.com"]
+    assert _b["route"]["rules"][2]["domain_suffix"] == ["mycompany.com"]
+    assert {r["tag"] for r in _b["route"]["rule_set"]} == {"geosite-cn", "geoip-cn"}
+    assert any(r.get("rule_set") == ["geosite-cn"] and r["outbound"] == "direct"
+               for r in _b["route"]["rules"])
+    assert any(r.get("ip_is_private") for r in _b["route"]["rules"])
+    assert _b["dns"]["final"] == "remote"
+    assert _b["route"]["default_domain_resolver"] == "local"
+    _dns = {tuple(r.get("domain_suffix", [])): r["server"]
+            for r in _b["dns"]["rules"] if r.get("domain_suffix")}
+    assert _dns[("google.com",)] == "remote"
+    assert _dns[("mycompany.com",)] == "local"
+    _d = app.build_singbox_config(_node, 10801, "direct", [], ["google.com"])
+    assert _d["route"]["final"] == "direct"
+    assert _d["route"]["rules"][1]["outbound"] == "proxy", "全部直连时自定义走节点仍生效"
+    _xb = app.build_xray_config(_node, 10802, "bypass_cn",
+                                ["mycompany.com"], ["google.com"], xray_geo=True)
+    _xr = _xb["routing"]["rules"]
+    assert _xr[0]["outboundTag"] == "proxy" and "domain:google.com" in _xr[0]["domain"]
+    assert _xr[1]["outboundTag"] == "direct"
+    assert any("geosite:cn" in (r.get("domain") or []) for r in _xr)
+    assert _xr[-1]["outboundTag"] == "proxy"
+    assert app.route_mode_of({}) == "global"
+    assert app.route_mode_of({"route_mode": "bypass_cn"}) == "bypass_cn"
+    assert app.route_mode_of({"route_mode": "bypass_cn"},
+                             {"route_mode": "direct"}) == "direct"
+    assert app.route_mode_of({"route_mode": "bogus"}) == "global"
+    assert app.sanitize_domains(
+        "https://WWW.Example.com/path\n*.foo.cn, bar.com\n#注释\nbar.com") == \
+        ["www.example.com", "foo.cn", "bar.com"]
+    try:
+        app.sanitize_domains("不是域名!!")
+        raise AssertionError("坏域名没报错")
+    except ValueError:
+        pass
+    # 规则集下载/缓存:假拉取校验 SRS 魔数并落盘,坏内容不覆盖
+    import tempfile as _tf
+    _old_data = app.DATA_DIR
+    app.DATA_DIR = Path(_tf.mkdtemp(prefix="xpb-rules-"))
+    try:
+        _res = app.download_rulesets(fetch_fn=lambda url: b"SRS\x01" + b"x" * 2000)
+        assert _res["ok"] and all(r["source"] == "cache"
+                                  for r in _res["rulesets"]), _res
+        _res2 = app.download_rulesets(fetch_fn=lambda url: b"<html>404</html>")
+        assert not _res2["ok"]
+        assert all(r["available"] for r in app.rulesets_status()), "坏下载不该毁缓存"
+    finally:
+        app.DATA_DIR = _old_data
     assert reality["outbounds"][0]["flow"] == "xtls-rprx-vision"
     for bad in ["http://example.com", "vless://@example.com:443",
                 "trojan://pass@example.com", "ss://@@"]:
@@ -73,6 +134,23 @@ def unit_tests():
             raise AssertionError(f"坏链接没报错:{bad}")
         except ValueError:
             pass
+    # ---- v0.6.0 指纹伪装:同种子一致、不同环境不同、默认开、种子不回显
+    _fa = {"id": "a", "fingerprint_seed": "seed-a"}
+    _fb = {"id": "b", "fingerprint_seed": "seed-b"}
+    assert app.fingerprint_script(_fa) == app.fingerprint_script(_fa)
+    assert app.fingerprint_script(_fa) != app.fingerprint_script(_fb)
+    for _k in ("getImageData", "toDataURL", "37445", "37446",
+               "getFloatFrequencyData", "getChannelData",
+               "hardwareConcurrency", "deviceMemory", "fonts.check",
+               "availWidth"):
+        assert _k in app.fingerprint_script(_fa), _k
+    _fp = app.sanitize_profile({"name": "指纹环境"})
+    assert _fp["fingerprint_enabled"] is True and _fp["fingerprint_seed"]
+    _pub = app.public_profile(_fp)
+    assert "fingerprint_seed" not in _pub and _pub["fingerprint_enabled"]
+    _fp2 = app.sanitize_profile({"fingerprint_enabled": False}, existing=_fp)
+    assert _fp2["fingerprint_enabled"] is False
+    assert _fp2["fingerprint_seed"] == _fp["fingerprint_seed"], "种子应保持不变"
     # 旧实例探测:本工具页面返回版本号,没服务返回 None
     import threading as _th
     from http.server import BaseHTTPRequestHandler as _H, ThreadingHTTPServer as _S
@@ -781,6 +859,32 @@ def main():
         assert "纽约" in tr["result"]["location"], tr
         assert tr["result"]["latency_ms"] is not None
         assert FAKE_UUID not in json.dumps(tr), "测速结果漏了密钥"
+        # ---- v0.6.0 全局分流:设置里切国内直连+自定义规则,运行中重启核心生效
+        _set = call("POST", "/api/settings", {
+            "route_mode": "bypass_cn",
+            "custom_direct_domains": "mycompany.com",
+            "custom_proxy_domains": "google.com"})
+        assert _set["route_changed"] is True and _set["restarted"] == 1, _set
+        time.sleep(0.5)
+        _cfg = json.loads(core_cfg.read_text())
+        assert _cfg["route"]["final"] == "proxy"
+        assert _cfg["route"]["rules"][1]["domain_suffix"] == ["google.com"]
+        assert _cfg["route"]["rules"][2]["domain_suffix"] == ["mycompany.com"]
+        _lst = call("GET", "/api/profiles")
+        assert _lst["route_mode"] == "bypass_cn"
+        assert _lst["custom_direct_domains"] == ["mycompany.com"]
+        assert _lst["profiles"][0]["effective_route_mode"] == "bypass_cn"
+        assert all(r["available"] for r in _lst["rulesets"]), _lst["rulesets"]
+        # 每环境覆盖回全部走节点,同样立即生效
+        _put = call("PUT", f"/api/profiles/{np['id']}", {"route_mode": "global"})
+        assert _put["restarted"] == 1, _put
+        time.sleep(0.5)
+        _cfg = json.loads(core_cfg.read_text())
+        assert not any(r.get("rule_set") for r in _cfg["route"].get("rules", [])), _cfg
+        # 还原全局默认,免得影响后面用例
+        call("PUT", f"/api/profiles/{np['id']}", {"route_mode": ""})
+        call("POST", "/api/settings", {"route_mode": "global",
+             "custom_direct_domains": "", "custom_proxy_domains": ""})
         call("POST", f"/api/profiles/{np['id']}/stop", {})
         time.sleep(0.5)
         # ---- v0.5.2 多网站+账号:保存/卡片数据/点开网站/外部关窗
@@ -948,15 +1052,19 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.5.4"
+        assert call("GET", "/api/health")["version"] == "0.6.0"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.5.4" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.0" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
                      "@media (max-width:680px)"):
             assert mark in index, f"界面优化标记缺失:{mark}"
+        for mark in ("s_route_mode", "s_custom_direct", "s_custom_proxy",
+                     "f_route_mode", "updateRulesets", "国内直连",
+                     "f_fingerprint", "指纹伪装"):
+            assert mark in index, f"分流界面标记缺失:{mark}"
         for mark in ("dlgPw", "openPwImport", "pwCsvSites",
                      "导入 Chrome 密码", "立刻删除导出的 CSV"):
             assert mark in index, f"密码导入界面标记缺失:{mark}"

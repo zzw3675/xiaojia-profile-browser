@@ -16,7 +16,9 @@ sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
   设置里点「一键下载核心」(从 sing-box 官方 GitHub 下载并校验 SHA256)、
   点「刷新订阅」(只 GET 用户自己填的订阅地址)、节点测速/自动切换
   健康检查(经节点请求测速端点);定时自动刷新订阅(v0.5.0,用户在
-  环境里设了间隔才开,同样只 GET 用户填的订阅地址)
+  环境里设了间隔才开,同样只 GET 用户填的订阅地址);分流规则集
+  自动更新(v0.6.0,开了「国内直连」才从 sing-box 官方仓库拉
+  geosite-cn/geoip-cn,失败用本地缓存/包内离线版)
 - 配置只存本地 JSON(data/profiles.json)
 
 只用 Python 标准库,免装依赖。Python 3.9+ 即可。
@@ -48,7 +50,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.5.4"
+VERSION = "0.6.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -132,6 +134,186 @@ def proxy_mode_of(p):
     if p.get("nodes") or p.get("node_link"):
         return "node"
     return "manual" if p.get("proxy") else "none"
+
+
+# ---------------------------------------------------------------- 分流(v0.6.0)
+# 全局路由模式(设置里统一改,像 Throne):global=全部走节点(默认,旧行为)
+# bypass_cn=国内直连/国外走节点,direct=全部直连。每环境可单独覆盖
+# (profile["route_mode"] 空=跟随全局)。自定义直连/走节点域名在设置里填,
+# 优先级高于默认规则集。规则集用 sing-box 官方 geosite-cn/geoip-cn(.srs),
+# 试用包内带离线版(rules/),开启分流后自动从官方仓库更新到 data/rules/,
+# 失败用缓存。DNS:国内域名走国内 DNS(223.5.5.5)直连解析,国外域名经节点
+# 用 8.8.8.8 解析,防污染也防泄漏。
+ROUTE_MODES = ("global", "bypass_cn", "direct")
+ROUTE_MODE_LABELS = {"global": "全部走节点", "bypass_cn": "国内直连",
+                     "direct": "全部直连"}
+RULESET_URLS = {
+    "geosite-cn": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+    "geoip-cn": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+}
+RULESET_MAX_AGE = 24 * 3600  # 缓存超过一天后台自动更新
+# 规则集拿不到时的兜底:常见国内域名后缀(不全,但保底)
+CN_DOMAIN_SUFFIXES = [
+    "cn", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "baidu.com", "qq.com", "taobao.com", "tmall.com", "jd.com",
+    "bilibili.com", "zhihu.com", "weibo.com", "163.com", "126.com",
+    "aliyun.com", "alipay.com", "weixin.qq.com", "douyin.com",
+    "toutiao.com", "csdn.net", "gitee.com", "mi.com", "huawei.com",
+]
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+_ruleset_lock = threading.Lock()
+_ruleset_updating = False
+
+
+def sanitize_domains(raw, field="域名"):
+    """整理自定义域名列表(字符串多行或列表):去协议/路径/通配符,小写去重。
+    非法行抛 ValueError(指出是哪行)。"""
+    if raw is None:
+        return []
+    lines = raw.splitlines() if isinstance(raw, str) else list(raw)
+    out, seen = [], set()
+    for line in lines:
+        for part in str(line).replace(",", "\n").splitlines():
+            d = part.strip().lower()
+            if not d or d.startswith("#"):
+                continue
+            if "://" in d:
+                d = urlparse(d).hostname or ""
+            d = d.split("/")[0].split(":")[0].lstrip("*").lstrip(".").rstrip(".")
+            if not _DOMAIN_RE.match(d):
+                raise ValueError(f"{field}里有一行不是域名:{part.strip()[:60]}")
+            if d not in seen:
+                seen.add(d)
+                out.append(d)
+    return out[:500]
+
+
+def route_mode_of(store, profile=None):
+    """环境实际分流模式:环境覆盖优先,否则全局,默认全部走节点。"""
+    own = str((profile or {}).get("route_mode", "")).strip().lower()
+    if own in ROUTE_MODES:
+        return own
+    mode = str((store or {}).get("route_mode", "")).strip().lower()
+    return mode if mode in ROUTE_MODES else "global"
+
+
+def _ruleset_file(name):
+    """规则集文件:优先 data/rules/ 缓存(自动更新的),其次包内 rules/ 离线版。"""
+    cache = DATA_DIR / "rules" / f"{name}.srs"
+    if cache.is_file():
+        return cache, "cache"
+    bundled = BASE_DIR / "rules" / f"{name}.srs"
+    if bundled.is_file():
+        return bundled, "bundled"
+    return None, ""
+
+
+def rulesets_status():
+    out = []
+    for name in RULESET_URLS:
+        path, source = _ruleset_file(name)
+        out.append({"name": name, "available": bool(path), "source": source,
+                    "size": path.stat().st_size if path else 0,
+                    "updated_at": int(path.stat().st_mtime) if path else 0})
+    return out
+
+
+def _fetch_url_bytes(url, timeout=30):
+    """直连优先,失败试本机常见代理端口(Throne 2080 / Clash 7890)。"""
+    errors = []
+    for route in (None, "http://127.0.0.1:2080", "http://127.0.0.1:7890"):
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler(
+                    {"http": route, "https": route} if route else {}))
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "xiaojia-profile-browser"})
+            with opener.open(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            errors.append(f"{'直连' if route is None else route}:{e}")
+    raise RuntimeError("; ".join(errors))
+
+
+def download_rulesets(fetch_fn=None):
+    """从 sing-box 官方仓库拉 geosite-cn/geoip-cn 到 data/rules/。
+    校验 SRS 魔数才落盘;单个失败不影响另一个,旧缓存保留。"""
+    fetch = fetch_fn or _fetch_url_bytes
+    results = []
+    for name, url in RULESET_URLS.items():
+        try:
+            data = fetch(url)
+            if not data.startswith(b"SRS") or len(data) < 1000:
+                raise RuntimeError("下载内容不是有效的 .srs 规则集")
+            folder = DATA_DIR / "rules"
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / f"{name}.srs.tmp"
+            tmp.write_bytes(data)
+            os.replace(tmp, folder / f"{name}.srs")
+            results.append({"name": name, "ok": True, "size": len(data)})
+        except Exception as e:
+            results.append({"name": name, "ok": False, "error": str(e)[:200]})
+    return {"ok": all(r["ok"] for r in results), "results": results,
+            "rulesets": rulesets_status()}
+
+
+def _rulesets_stale():
+    for name in RULESET_URLS:
+        path, source = _ruleset_file(name)
+        if not path or source != "cache":
+            return True
+        if time.time() - path.stat().st_mtime > RULESET_MAX_AGE:
+            return True
+    return False
+
+
+def _bypass_in_use(store):
+    if route_mode_of(store) == "bypass_cn":
+        return True
+    return any(route_mode_of(store, p) == "bypass_cn"
+               for p in store.get("profiles", []))
+
+
+def maybe_update_rulesets_async(store):
+    """开了国内直连且规则集过期/只有离线版时,后台自动更新;
+    更新成功后重启运行中的核心让新规则生效。失败静默用缓存。"""
+    global _ruleset_updating
+    if not _bypass_in_use(store) or not _rulesets_stale():
+        return False
+    with _ruleset_lock:
+        if _ruleset_updating:
+            return False
+        _ruleset_updating = True
+
+    def worker():
+        global _ruleset_updating
+        try:
+            result = download_rulesets()
+            if result["ok"]:
+                with _lock:
+                    fresh = load_store()
+                restart_running_cores(fresh)
+        except Exception:
+            pass
+        finally:
+            with _ruleset_lock:
+                _ruleset_updating = False
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def watch_rulesets():
+    """定时检查规则集是否过期(每 6 小时看一眼,过期才拉)。"""
+    while True:
+        time.sleep(6 * 3600)
+        try:
+            with _lock:
+                store = load_store()
+            maybe_update_rulesets_async(store)
+        except Exception:
+            pass
 
 
 def _sync_node_fields(p):
@@ -267,7 +449,9 @@ def load_store():
                 return data
         except Exception:
             pass
-    return {"browser_path": "", "core_path": "", "profiles": []}
+    return {"browser_path": "", "core_path": "", "route_mode": "global",
+            "custom_direct_domains": [], "custom_proxy_domains": [],
+            "profiles": []}
 
 
 def _chmod_private(path):
@@ -366,6 +550,20 @@ def sanitize_profile(raw, existing=None):
         except (TypeError, ValueError):
             raise ValueError("自动检查间隔要填 1-120 的分钟数")
     p.setdefault("auto_interval_min", 5)
+    # 分流覆盖(v0.6.0):空=跟随全局设置
+    if "route_mode" in raw:
+        rm = str(raw.get("route_mode", "")).strip().lower()
+        if rm and rm not in ROUTE_MODES:
+            raise ValueError("分流模式只能是跟随全局/全部走节点/国内直连/全部直连")
+        p["route_mode"] = rm
+    p.setdefault("route_mode", "")
+    # 指纹伪装(v0.6.0):默认开;每环境固定种子,同环境每次启动指纹一致,
+    # 不同环境不同。种子只存本地配置,不回显界面。
+    if "fingerprint_enabled" in raw:
+        p["fingerprint_enabled"] = bool(raw.get("fingerprint_enabled"))
+    p.setdefault("fingerprint_enabled", True)
+    if not str(p.get("fingerprint_seed", "")).strip():
+        p["fingerprint_seed"] = uuid.uuid4().hex
 
     # ---- 节点列表增删
     remove_ids = raw.get("remove_node_ids") or []
@@ -435,12 +633,14 @@ def sanitize_profile(raw, existing=None):
     return p
 
 
-def public_profile(p, running=False):
+def public_profile(p, running=False, store=None):
     """给界面的环境表示:节点链接含密钥,绝不回显,只给协议与名称。"""
     migrate_profile_nodes(p)
     migrate_profile_sites(p)
     out = {k: v for k, v in p.items()
-           if k not in ("node_link", "nodes", "subscription_url")}
+           if k not in ("node_link", "nodes", "subscription_url",
+                        "fingerprint_seed")}
+    out["fingerprint_enabled"] = bool(p.get("fingerprint_enabled", True))
     act = active_node(p)
     out["proxy_mode"] = proxy_mode_of(p)
     out["nodes"] = [{"id": n["id"], "name": n.get("name", ""),
@@ -471,6 +671,8 @@ def public_profile(p, running=False):
     out["has_node"] = out["proxy_mode"] == "node" and bool(act)
     out["node_name"] = act.get("name", "") if act else ""
     out["node_protocol"] = act.get("protocol", "") if act else ""
+    out["route_mode"] = str(p.get("route_mode", "") or "")
+    out["effective_route_mode"] = route_mode_of(store or {}, p)
     out["color"] = color_for(p)
     out["running"] = running
     return out
@@ -1030,7 +1232,9 @@ def _singbox_transport(node):
     raise ValueError(f"sing-box 不支持 {net} 传输,请换 xray 核心或换节点")
 
 
-def build_singbox_config(node, local_port):
+def build_singbox_config(node, local_port, route_mode="global",
+                         custom_direct=(), custom_proxy=(),
+                         ruleset_paths=None):
     p, tls = node["params"], _tls_params(node)
     out = {"type": node["protocol"], "tag": "proxy",
            "server": node["server"], "server_port": node["port"]}
@@ -1082,16 +1286,82 @@ def build_singbox_config(node, local_port):
             t["reality"] = {"enabled": True, "public_key": tls["pbk"],
                             "short_id": tls["sid"]}
         out["tls"] = t
-    return {
+    if route_mode not in ROUTE_MODES:
+        route_mode = "global"
+    custom_direct = list(custom_direct or ())
+    custom_proxy = list(custom_proxy or ())
+    bypass = route_mode == "bypass_cn"
+    rule_sets, rs_tags = [], []
+    if bypass:
+        paths = ruleset_paths
+        if paths is None:
+            paths = {name: (str(_ruleset_file(name)[0])
+                            if _ruleset_file(name)[0] else "")
+                     for name in RULESET_URLS}
+        for name in RULESET_URLS:
+            if paths.get(name):
+                rule_sets.append({"type": "local", "tag": name,
+                                  "format": "binary", "path": paths[name]})
+                rs_tags.append(name)
+    rules = []
+    if bypass or custom_direct or custom_proxy:
+        rules.append({"action": "sniff"})
+    # 自定义规则优先级最高:走节点名单先于直连名单与默认规则集
+    if custom_proxy:
+        rules.append({"domain_suffix": custom_proxy, "outbound": "proxy"})
+    if custom_direct:
+        rules.append({"domain_suffix": custom_direct, "outbound": "direct"})
+    if bypass:
+        rules.append({"ip_is_private": True, "outbound": "direct"})
+        for tag in rs_tags:
+            rules.append({"rule_set": [tag], "outbound": "direct"})
+        # 兜底后缀:规则集缺失/未覆盖时国内常见域名仍直连
+        rules.append({"domain_suffix": CN_DOMAIN_SUFFIXES,
+                      "outbound": "direct"})
+    route = {"final": "direct" if route_mode == "direct" else "proxy"}
+    if rules:
+        route["rules"] = rules
+    if rule_sets:
+        route["rule_set"] = rule_sets
+    config = {
         "log": {"level": "warn"},
         "inbounds": [{"type": "socks", "tag": "in",
                       "listen": "127.0.0.1", "listen_port": local_port}],
         "outbounds": [out, {"type": "direct", "tag": "direct"}],
-        "route": {"final": "proxy"},
+        "route": route,
     }
+    if bypass or custom_direct or custom_proxy:
+        # DNS 分流:国内/自定义直连域名用国内 DNS 直连解析(快且不绕节点),
+        # 其余经节点用 8.8.8.8 解析(防污染、防真实 IP 泄漏到国内 DNS)
+        dns_rules = []
+        if custom_proxy:
+            dns_rules.append({"domain_suffix": custom_proxy, "server": "remote"})
+        if custom_direct:
+            dns_rules.append({"domain_suffix": custom_direct, "server": "local"})
+        if bypass and "geosite-cn" in rs_tags:
+            dns_rules.append({"rule_set": ["geosite-cn"], "server": "local"})
+        if bypass:
+            dns_rules.append({"domain_suffix": CN_DOMAIN_SUFFIXES,
+                              "server": "local"})
+        config["dns"] = {
+            "servers": [
+                # local 不写 detour:默认直连;写 detour=direct 会被
+                # sing-box 拒绝启动(detour to an empty direct outbound)
+                {"type": "udp", "tag": "local", "server": "223.5.5.5"},
+                {"type": "udp", "tag": "remote", "server": "8.8.8.8",
+                 "detour": "proxy"},
+            ],
+            "rules": dns_rules,
+            "final": "local" if route_mode == "direct" else "remote",
+        }
+        # 节点服务器域名本身用国内 DNS 直连解析(不经节点,避免套娃);
+        # sing-box 1.12+ 必填,否则核心拒绝启动
+        config["route"]["default_domain_resolver"] = "local"
+    return config
 
 
-def build_xray_config(node, local_port):
+def build_xray_config(node, local_port, route_mode="global",
+                      custom_direct=(), custom_proxy=(), xray_geo=False):
     p, tls = node["params"], _tls_params(node)
     proto = node["protocol"]
     if proto == "hysteria2":
@@ -1155,19 +1425,63 @@ def build_xray_config(node, local_port):
             stream["httpupgradeSettings"] = {"path": p.get("path") or "/",
                                              "host": p.get("host") or ""}
         outbound["streamSettings"] = stream
-    return {
+    if route_mode not in ROUTE_MODES:
+        route_mode = "global"
+    custom_direct = list(custom_direct or ())
+    custom_proxy = list(custom_proxy or ())
+    bypass = route_mode == "bypass_cn"
+    # xray 分流:有 geo 文件(geosite.dat/geoip.dat 在核心旁)用 geosite:cn,
+    # 否则退化为内置国内域名后缀;自定义规则优先级最高
+    rules = []
+    if custom_proxy:
+        rules.append({"type": "field",
+                      "domain": [f"domain:{d}" for d in custom_proxy],
+                      "outboundTag": "proxy"})
+    if custom_direct:
+        rules.append({"type": "field",
+                      "domain": [f"domain:{d}" for d in custom_direct],
+                      "outboundTag": "direct"})
+    if bypass:
+        rules.append({"type": "field", "ip": ["geoip:private"],
+                      "outboundTag": "direct"})
+        if xray_geo:
+            rules.append({"type": "field", "domain": ["geosite:cn"],
+                          "outboundTag": "direct"})
+            rules.append({"type": "field", "ip": ["geoip:cn"],
+                          "outboundTag": "direct"})
+        rules.append({"type": "field",
+                      "domain": [f"domain:{d}" for d in CN_DOMAIN_SUFFIXES],
+                      "outboundTag": "direct"})
+    final_tag = "direct" if route_mode == "direct" else "proxy"
+    rules.append({"type": "field", "network": "tcp,udp",
+                  "outboundTag": final_tag})
+    config = {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": local_port,
                       "protocol": "socks", "settings": {"udp": True}}],
         "outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}],
+        "routing": {"domainStrategy": "IPIfNonMatch", "rules": rules},
     }
+    if bypass or custom_direct or custom_proxy:
+        cn_domains = [f"domain:{d}" for d in custom_direct]
+        if bypass:
+            cn_domains += (["geosite:cn"] if xray_geo else
+                           [f"domain:{d}" for d in CN_DOMAIN_SUFFIXES])
+        config["dns"] = {"servers": [
+            {"address": "223.5.5.5", "domains": cn_domains,
+             "skipFallback": True},
+            "8.8.8.8"]}
+    return config
 
 
-def build_core_config(core_type, node, local_port):
+def build_core_config(core_type, node, local_port, route_mode="global",
+                      custom_direct=(), custom_proxy=(), xray_geo=False):
     if core_type == "sing-box":
-        return build_singbox_config(node, local_port)
+        return build_singbox_config(node, local_port, route_mode,
+                                    custom_direct, custom_proxy)
     if core_type == "xray":
-        return build_xray_config(node, local_port)
+        return build_xray_config(node, local_port, route_mode,
+                                 custom_direct, custom_proxy, xray_geo)
     raise ValueError("认不出核心类型,请用 sing-box 或 xray")
 
 
@@ -1329,7 +1643,8 @@ def start_core_download():
     return dict(_core_download)
 
 
-def start_core(store, profile, node, local_port=None, tag="", wait_timeout=8):
+def start_core(store, profile, node, local_port=None, tag="", wait_timeout=8,
+               route_mode=None, use_custom=True):
     """起本地核心进程,返回 (proc, 本地端口, 配置文件, 日志句柄)。
     local_port 指定时复用该端口(运行中切换节点时浏览器代理地址不变)。"""
     core_type, core_path = detect_core(store)
@@ -1339,8 +1654,14 @@ def start_core(store, profile, node, local_port=None, tag="", wait_timeout=8):
         raise RuntimeError("认不出核心类型,请确认填的是 sing-box 或 xray 的可执行文件")
     if not local_port:
         local_port = alloc_debug_port()
+    mode = route_mode if route_mode in ROUTE_MODES else route_mode_of(store, profile)
+    custom_direct = store.get("custom_direct_domains") or [] if use_custom else []
+    custom_proxy = store.get("custom_proxy_domains") or [] if use_custom else []
+    xray_geo = (Path(core_path).parent / "geosite.dat").is_file() and \
+        (Path(core_path).parent / "geoip.dat").is_file()
     try:
-        config = build_core_config(core_type, node, local_port)
+        config = build_core_config(core_type, node, local_port, mode,
+                                   custom_direct, custom_proxy, xray_geo)
     except ValueError as e:
         raise RuntimeError(str(e))
     CORES_DIR.mkdir(parents=True, exist_ok=True)
@@ -1397,6 +1718,43 @@ def _stop_core(entry):
             pass
     if entry.get("core_config"):
         Path(entry["core_config"]).unlink(missing_ok=True)
+
+
+def restart_running_cores(store, profile_ids=None):
+    """分流/自定义规则改了之后,同端口重启运行中环境的核心让新规则生效
+    (浏览器窗口不用关,中继不断)。返回 {"restarted": n, "errors": [...]}。"""
+    restarted, errors = 0, []
+    for profile in store.get("profiles", []):
+        if profile_ids is not None and profile["id"] not in profile_ids:
+            continue
+        entry = _running.get(profile["id"])
+        if not entry or entry["proc"].poll() is not None:
+            continue
+        if not entry.get("core_proc") or proxy_mode_of(profile) != "node":
+            continue
+        act = active_node(profile)
+        if not act:
+            continue
+        port = entry["core_port"]
+        _stop_core(entry)
+        entry.update(core_proc=None, core_config=None, core_log=None)
+        last_err = None
+        for _ in range(3):
+            try:
+                node = parse_node_link(act["link"])
+                proc, _, config_file, log_fh = start_core(
+                    store, profile, node, local_port=port)
+                entry.update(core_proc=proc, core_config=config_file,
+                             core_log=log_fh)
+                restarted += 1
+                last_err = None
+                break
+            except (RuntimeError, ValueError) as e:
+                last_err = e
+                time.sleep(0.4)
+        if last_err:
+            errors.append(f"{profile.get('name', '')}:{last_err}")
+    return {"restarted": restarted, "errors": errors}
 
 
 # ---------------------------------------------------------------- 启动命令
@@ -1792,7 +2150,11 @@ def test_node(store, profile, node_id="", timeout=10):
     if not target:
         raise ValueError("这个环境还没有节点")
     entry = _running.get(profile["id"])
-    use_existing = bool(entry and entry["proc"].poll() is None
+    # 测速测的是节点本身:分流/自定义规则会让测速流量直连测出假结果,
+    # 运行中核心不是纯全局模式时不用它,临时起全局核心测
+    pure_global = (route_mode_of(store, profile) == "global"
+                   and not (store.get("custom_direct_domains") or []))
+    use_existing = bool(pure_global and entry and entry["proc"].poll() is None
                         and entry.get("core_proc")
                         and entry["core_proc"].poll() is None
                         and active_node(profile)
@@ -1807,7 +2169,8 @@ def test_node(store, profile, node_id="", timeout=10):
             node = parse_node_link(target["link"])
             proc, socks_port, config_file, log_fh = start_core(
                 store, profile, node, tag=f"-test-{target['id']}",
-                wait_timeout=max(1.0, min(5.0, left() - 2)))
+                wait_timeout=max(1.0, min(5.0, left() - 2)),
+                route_mode="global", use_custom=False)
             temp_entry = {"core_proc": proc, "core_config": config_file,
                           "core_log": log_fh}
         if left() <= 0.5:
@@ -2164,6 +2527,7 @@ def clone_profile(store, profile, copy_data=False):
     if new.get("active_node_id") in id_map:
         new["active_node_id"] = id_map[new["active_node_id"]]
     new["hotkey"] = ""  # 快捷键唯一,不随复制带走
+    new["fingerprint_seed"] = uuid.uuid4().hex  # 副本是另一个环境,指纹要不同
     new["traffic_total_up"] = 0
     new["traffic_total_down"] = 0
     _sync_node_fields(new)
@@ -2371,6 +2735,137 @@ def _ws_recv_frame(sock):
     return opcode, payload
 
 
+
+# ---------------------------------------------------------------- 指纹伪装(v0.6.0)
+# CDP 注入应用层微扰:Canvas/WebGL/Audio/屏幕/硬件/字体枚举。
+# 每环境固定种子派生参数,同环境每次启动一致、不同环境不同。
+# 边界(如实):只是 JS 层伪装,TLS/JA3、HTTP2、真实硬件与行为特征
+# 仍是本机 Chrome 的,高强度风控仍可能关联;关掉开关即完全不用。
+_FP_SCREENS = [(1920, 1080), (2560, 1440), (1366, 768), (1536, 864),
+               (1440, 900), (1680, 1050), (1280, 720), (1600, 900)]
+_FP_WEBGL = [
+    ("Google Inc. (Intel)",
+     "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (Intel)",
+     "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (NVIDIA)",
+     "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (NVIDIA)",
+     "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (AMD)",
+     "ANGLE (AMD, AMD Radeon RX 580 Series Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+]
+_FP_FONTS = ["Arial", "Verdana", "Tahoma", "Georgia", "Times New Roman",
+             "Courier New", "Microsoft YaHei", "SimSun", "SimHei",
+             "PingFang SC", "Helvetica", "Calibri", "Cambria", "Consolas",
+             "Segoe UI", "Impact", "Comic Sans MS", "Trebuchet MS"]
+
+
+def fingerprint_params(profile):
+    """由环境种子确定性派生指纹参数(同种子同结果)。"""
+    import random as _random
+    seed = str(profile.get("fingerprint_seed") or profile.get("id") or "xpb")
+    rng = _random.Random(int(hashlib.sha256(seed.encode()).hexdigest()[:16], 16))
+    width, height = rng.choice(_FP_SCREENS)
+    vendor, renderer = rng.choice(_FP_WEBGL)
+    return {
+        "seed": rng.randrange(1, 2 ** 31),
+        "width": width, "height": height,
+        "availWidth": width, "availHeight": height - rng.choice([40, 48]),
+        "colorDepth": 24, "pixelDepth": 24,
+        "devicePixelRatio": rng.choice([1, 1, 1.25, 1.5]),
+        "hardwareConcurrency": rng.choice([4, 6, 8, 8, 12, 16]),
+        "deviceMemory": rng.choice([4, 8, 8]),
+        "platform": "Win32", "maxTouchPoints": 0,
+        "webglVendor": vendor, "webglRenderer": renderer,
+        "fonts": [f for f in _FP_FONTS if rng.random() < 0.75],
+    }
+
+
+def fingerprint_script(profile):
+    """生成指纹注入脚本(所有 frame 都注入,含 iframe)。
+    每项独立 try,单项失败不影响页面;微扰幅度极小且种子确定,
+    同一环境多次读取结果一致,不破坏页面功能。"""
+    params = fingerprint_params(profile)
+    return (
+        "(()=>{if(window.__xpbFp)return;window.__xpbFp=1;"
+        f"const F={json.dumps(params)};"
+        "const def=(o,k,v)=>{try{Object.defineProperty(o,k,"
+        "{get:()=>v,configurable:true})}catch(e){}};"
+        # navigator / screen 基本属性
+        "try{def(Navigator.prototype,'hardwareConcurrency',F.hardwareConcurrency);"
+        "def(Navigator.prototype,'deviceMemory',F.deviceMemory);"
+        "def(Navigator.prototype,'platform',F.platform);"
+        "def(Navigator.prototype,'maxTouchPoints',F.maxTouchPoints);"
+        "def(Navigator.prototype,'webdriver',false);}catch(e){}"
+        "try{def(Screen.prototype,'width',F.width);"
+        "def(Screen.prototype,'height',F.height);"
+        "def(Screen.prototype,'availWidth',F.availWidth);"
+        "def(Screen.prototype,'availHeight',F.availHeight);"
+        "def(Screen.prototype,'colorDepth',F.colorDepth);"
+        "def(Screen.prototype,'pixelDepth',F.pixelDepth);"
+        "def(window,'devicePixelRatio',F.devicePixelRatio);}catch(e){}"
+        # 确定性伪随机(同种子同序列)
+        "let _s=F.seed>>>0;const rnd=()=>{_s=(_s*1664525+1013904223)>>>0;"
+        "return _s/4294967296};"
+        # Canvas:导出/读取时稀疏像素 R 通道 ±1,原画布恢复原样
+        "try{const tweak=(data)=>{const d=data.data;"
+        "for(let i=0;i<d.length;i+=401){d[i]=Math.max(0,Math.min(255,"
+        "d[i]+(rnd()<0.5?-1:1)))}return data};"
+        "const origGet=CanvasRenderingContext2D.prototype.getImageData;"
+        "CanvasRenderingContext2D.prototype.getImageData=function(...a){"
+        "return tweak(origGet.apply(this,a))};"
+        "const exportWithNoise=(canvas,fn)=>{try{const ctx=canvas.getContext('2d');"
+        "if(!ctx||!canvas.width||!canvas.height)return fn();"
+        "const orig=origGet.call(ctx,0,0,canvas.width,canvas.height);"
+        "const copy=new ImageData(new Uint8ClampedArray(orig.data),"
+        "orig.width,orig.height);ctx.putImageData(tweak(copy),0,0);"
+        "const out=fn();ctx.putImageData(orig,0,0);return out}"
+        "catch(e){return fn()}};"
+        "const origURL=HTMLCanvasElement.prototype.toDataURL;"
+        "HTMLCanvasElement.prototype.toDataURL=function(...a){"
+        "return exportWithNoise(this,()=>origURL.apply(this,a))};"
+        "const origBlob=HTMLCanvasElement.prototype.toBlob;"
+        "HTMLCanvasElement.prototype.toBlob=function(...a){"
+        "return exportWithNoise(this,()=>origBlob.apply(this,a))};}catch(e){}"
+        # WebGL 厂商/渲染器
+        "try{const patchGL=(proto)=>{if(!proto)return;"
+        "const orig=proto.getParameter;"
+        "proto.getParameter=function(p){"
+        "if(p===37445)return F.webglVendor;"
+        "if(p===37446)return F.webglRenderer;"
+        "return orig.call(this,p)}};"
+        "patchGL(window.WebGLRenderingContext&&WebGLRenderingContext.prototype);"
+        "patchGL(window.WebGL2RenderingContext&&WebGL2RenderingContext.prototype);"
+        "}catch(e){}"
+        # AudioContext:频谱/采样稀疏微扰
+        "try{const an=window.AnalyserNode&&AnalyserNode.prototype;"
+        "if(an){const of=an.getFloatFrequencyData;"
+        "an.getFloatFrequencyData=function(a){of.call(this,a);"
+        "for(let i=0;i<a.length;i+=17)a[i]+=(rnd()-0.5)*0.0001};"
+        "const ob=an.getByteFrequencyData;"
+        "an.getByteFrequencyData=function(a){ob.call(this,a);"
+        "for(let i=0;i<a.length;i+=17)a[i]=Math.max(0,Math.min(255,"
+        "a[i]+(rnd()<0.5?-1:1)))}}"
+        "const ab=window.AudioBuffer&&AudioBuffer.prototype;"
+        "if(ab){const og=ab.getChannelData;"
+        "ab.getChannelData=function(ch){const d=og.call(this,ch);"
+        "for(let i=0;i<d.length;i+=997)d[i]+=(rnd()-0.5)*0.000001;return d}}"
+        "}catch(e){}"
+        # 字体枚举干扰:document.fonts.check 对常见字体按种子子集回答
+        "try{if(document.fonts&&document.fonts.check){"
+        "const origCheck=document.fonts.check.bind(document.fonts);"
+        "document.fonts.check=(font,text)=>{try{"
+        r"const fam=String(font).replace(/^[0-9.]+(px|pt|em|rem)\s+/,'')"
+        ".replace(/['\"]/g,'').trim();"
+        "const known=" + json.dumps(_FP_FONTS) + ";"
+        "if(known.includes(fam))return F.fonts.includes(fam);"
+        "return origCheck(font,text)}catch(e){return origCheck(font,text)}}}"
+        "}catch(e){}"
+        "})()"
+    )
+
+
 def title_marker_script(profile):
     """生成注入脚本:标题加「彩色圆点 [环境名]」前缀 + 页面顶部同色色条。
     纯本地改显示,不联网、不读页面数据;前缀只加一次,SPA 改标题时
@@ -2436,6 +2931,8 @@ def watch_title_marker(profile, debug_port, stop_event, is_alive,
     自动注入标题前缀与色条。chrome:// 等内部页注入会被浏览器拒绝,
     静默跳过(新标签页标题保持原样)。"""
     script = title_marker_script(profile)
+    if profile.get("fingerprint_enabled", True):
+        script = fingerprint_script(profile) + ";" + script
     active = set()
     lock = threading.Lock()
 
@@ -3170,7 +3667,7 @@ class Handler(BaseHTTPRequestHandler):
                         changed = sync_entry_traffic(p, entry) or changed
                 if changed:
                     save_store(store)
-            profiles = [public_profile(p, running=is_running(p["id"]))
+            profiles = [public_profile(p, running=is_running(p["id"]), store=store)
                         for p in store["profiles"]]
             core_type, core_path = detect_core(store)
             self._send_json({"profiles": profiles,
@@ -3180,6 +3677,12 @@ class Handler(BaseHTTPRequestHandler):
                              "core_path": store.get("core_path", ""),
                              "core": {"found": bool(core_path), "type": core_type,
                                       "path": core_path},
+                             "route_mode": route_mode_of(store),
+                             "custom_direct_domains":
+                                 store.get("custom_direct_domains") or [],
+                             "custom_proxy_domains":
+                                 store.get("custom_proxy_domains") or [],
+                             "rulesets": rulesets_status(),
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
         elif path == "/api/core/download":
             self._send_json(dict(_core_download))
@@ -3313,7 +3816,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "cancelled": False,
                                  "browser_path": target,
                                  "browser_label": browser_label(target)})
+            elif path == "/api/rulesets/update":
+                result = download_rulesets()
+                restarted = {"restarted": 0, "errors": []}
+                if result["ok"]:
+                    with _lock:
+                        store = load_store()
+                    restarted = restart_running_cores(store)
+                self._send_json({"ok": result["ok"], **result, **restarted})
             elif path == "/api/settings":
+                route_changed = False
                 with _lock:
                     store = load_store()
                     if "browser_path" in body:
@@ -3321,8 +3833,32 @@ class Handler(BaseHTTPRequestHandler):
                         store["browser_path"] = resolve_shortcut(bp) if bp else ""
                     if "core_path" in body:
                         store["core_path"] = str(body.get("core_path", "")).strip()
+                    if "route_mode" in body:
+                        rm = str(body.get("route_mode", "")).strip().lower()
+                        if rm not in ROUTE_MODES:
+                            raise ValueError("分流模式不对")
+                        route_changed = route_changed or rm != route_mode_of(store)
+                        store["route_mode"] = rm
+                    if "custom_direct_domains" in body:
+                        vals = sanitize_domains(
+                            body.get("custom_direct_domains"), "自定义直连域名")
+                        route_changed = route_changed or \
+                            vals != (store.get("custom_direct_domains") or [])
+                        store["custom_direct_domains"] = vals
+                    if "custom_proxy_domains" in body:
+                        vals = sanitize_domains(
+                            body.get("custom_proxy_domains"), "自定义走节点域名")
+                        route_changed = route_changed or \
+                            vals != (store.get("custom_proxy_domains") or [])
+                        store["custom_proxy_domains"] = vals
                     save_store(store)
-                self._send_json({"ok": True})
+                restarted = {"restarted": 0, "errors": []}
+                if route_changed:
+                    # 运行中环境同端口重启核心,新分流立即生效不用关窗口
+                    restarted = restart_running_cores(store)
+                    maybe_update_rulesets_async(store)
+                self._send_json({"ok": True, "route_changed": route_changed,
+                                 **restarted})
             else:
                 m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|open-password-import|import-password-sites)$", path)
                 if not m:
@@ -3411,12 +3947,22 @@ class Handler(BaseHTTPRequestHandler):
                 store = load_store()
                 for i, p in enumerate(store["profiles"]):
                     if p["id"] == m.group(1):
+                        old_route = route_mode_of(store, p)
                         store["profiles"][i] = sanitize_profile(body, existing=p)
                         cleared = dedupe_hotkey(store, store["profiles"][i])
                         save_store(store)
+                        updated = store["profiles"][i]
+                        restarted = {"restarted": 0, "errors": []}
+                        if route_mode_of(store, updated) != old_route:
+                            restarted = restart_running_cores(
+                                store, {updated["id"]})
+                            maybe_update_rulesets_async(store)
                         return self._send_json(
                             {"ok": True, "hotkey_cleared": cleared,
-                             "profile": public_profile(store["profiles"][i])})
+                             **restarted,
+                             "profile": public_profile(
+                                 updated, running=is_running(updated["id"]),
+                                 store=store)})
         except ValueError as e:
             return self._send_json({"error": str(e)}, 400)
         self._send_json({"error": "环境不存在"}, 404)
@@ -3605,6 +4151,12 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label><input type="radio" name="proxy_mode" value="manual" onchange="toggleMode()">手填代理</label>
 <label><input type="radio" name="proxy_mode" value="node" onchange="toggleMode()">节点链接</label>
 </div>
+<label>分流模式(节点模式时生效;全局在「设置」里统一改)</label>
+<select id="f_route_mode">
+<option value="">跟随全局设置</option>
+<option value="global">全部走节点</option>
+<option value="bypass_cn">国内直连 · 国外走节点</option>
+<option value="direct">全部直连</option></select>
 <div id="box_proxy"><label>代理(HTTP / SOCKS5)</label><input id="f_proxy" placeholder="如:socks5://127.0.0.1:1080 或 http://127.0.0.1:7890"></div>
 <div id="box_node"><label>订阅地址(可选,填了可一键拉全部节点;含 token 不回显,留空=不改)</label>
 <div class="inline-row"><input id="f_subscription_url" placeholder="粘贴订阅链接 https://…">
@@ -3625,6 +4177,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <input id="f_auto_interval_min" type="number" min="1" max="120" value="5" style="max-width:160px">
 <p class="hint">手动切换后本次运行暂停自动切换,重启环境后恢复。</p></div>
 <div class="sect">高级(可空)</div>
+<label class="checkrow"><input type="checkbox" id="f_fingerprint" checked>指纹伪装(Canvas/WebGL/Audio/屏幕等微扰,每环境固定种子,同环境每次一致)</label>
 <div class="row"><div><label>语言</label><input id="f_lang" placeholder="如:en-US / zh-CN"></div>
 <div><label>时区</label><input id="f_timezone" placeholder="如:America/New_York"></div></div>
 <div class="row"><div><label>User-Agent(空=默认)</label><input id="f_user_agent" placeholder="留空用浏览器默认 UA"></div>
@@ -3647,6 +4200,20 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 下载:<a href="https://github.com/SagerNet/sing-box/releases" target="_blank" rel="noreferrer">sing-box</a>(支持全部协议,含 hysteria2)/
 <a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noreferrer">xray</a>(不支持 hysteria2),
 把可执行文件放进本工具目录的 bin/ 文件夹即可,或在上面填路径。</p>
+<div class="sect">分流(像 Throne 一样统一设置,所有节点环境共用)</div>
+<label>全局路由模式</label>
+<div class="modes">
+<label><input type="radio" name="s_route_mode" value="global">全部走节点</label>
+<label><input type="radio" name="s_route_mode" value="bypass_cn">国内直连 · 国外走节点</label>
+<label><input type="radio" name="s_route_mode" value="direct">全部直连</label>
+</div>
+<p class="hint">国内直连用 sing-box 官方 geosite-cn/geoip-cn 规则集判断(包内带离线版,开启后自动联网更新,失败用缓存)。每个环境也能在编辑里单独覆盖。切换后运行中的环境自动重启核心生效,不用关窗口。</p>
+<p class="hint" id="rulesetInfo"></p>
+<button type="button" class="btn-ghost" id="btnRuleset" onclick="updateRulesets()">立即更新分流规则集</button>
+<label>自定义直连域名(一行一个,优先级高于默认规则)</label>
+<textarea id="s_custom_direct" placeholder="如:example.cn&#10;mycompany.com"></textarea>
+<label>自定义走节点域名(一行一个,优先级最高)</label>
+<textarea id="s_custom_proxy" placeholder="如:google.com&#10;youtube.com"></textarea>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgSettings.close()">取消</button>
 <button class="btn">保存</button></div></form></dialog>
 
@@ -3696,6 +4263,16 @@ async function load(){
   $('detectedInfo').textContent=d.detected.length?('自动探测到:'+d.detected.map(x=>x.name).join('、')):'没探测到浏览器,请手填路径';
   $('s_browser_path').value=d.browser_path||'';
   $('s_core_path').value=d.core_path||'';
+  const rm=d.route_mode||'global';
+  document.querySelectorAll('input[name=s_route_mode]').forEach(r=>r.checked=r.value===rm);
+  if(document.activeElement!==$('s_custom_direct'))
+    $('s_custom_direct').value=(d.custom_direct_domains||[]).join('\n');
+  if(document.activeElement!==$('s_custom_proxy'))
+    $('s_custom_proxy').value=(d.custom_proxy_domains||[]).join('\n');
+  $('rulesetInfo').textContent='规则集:'+(d.rulesets||[]).map(r=>r.name
+    +(r.available?` ✔(${r.source==='cache'?'已更新':'包内离线版'}`
+      +(r.updated_at?', '+new Date(r.updated_at*1000).toLocaleDateString():'')+')'
+      :' ✘ 缺失')).join(' · ');
   $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
     :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
   $('empty').style.display=profiles.length?'none':'block';
@@ -3726,6 +4303,9 @@ function renderProfiles(){
         :(p.proxy_mode==='manual'&&p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
       ${p.lang?`<span class="tag">${esc(p.lang)}</span>`:''}${p.timezone?`<span class="tag">${esc(p.timezone)}</span>`:''}
       ${p.has_subscription?`<span class="tag">订阅 ${p.subscription_node_count} 节点${p.subscription_host?' · '+esc(p.subscription_host):''}</span>`:''}
+      ${p.has_node&&p.effective_route_mode&&p.effective_route_mode!=='global'
+        ?`<span class="tag">${p.effective_route_mode==='bypass_cn'?'国内直连':'全部直连'}${p.route_mode?'(本环境)':''}</span>`:''}
+      ${p.fingerprint_enabled!==false?'<span class="tag">指纹伪装</span>':''}
       ${p.auto_switch?`<span class="tag">自动切换${p.auto_paused?'(已暂停,重启恢复)':''}</span>`:''}
       ${p.last_switch?`<div>上次切换:${esc(p.last_switch.from_name||'—')} → ${esc(p.last_switch.to_name||'—')}(${esc(p.last_switch.reason||'')})</div>`:''}
       ${p.hotkey?`<span class="tag">快捷键 Ctrl+Alt+${esc(p.hotkey)}</span>`:''}
@@ -3928,6 +4508,8 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
     :'还没填订阅;填好保存后点「刷新订阅」拉节点';
   $('f_hotkey').value=p.hotkey||'';
   $('f_subscription_auto_hours').value=String(p.subscription_auto_hours||0);
+  $('f_route_mode').value=p.route_mode||'';
+  $('f_fingerprint').checked=p.fingerprint_enabled!==false;
   $('f_auto_switch').checked=!!p.auto_switch;
   $('f_auto_interval_min').value=p.auto_interval_min||5;
   removeNodeIds=new Set();
@@ -3950,6 +4532,8 @@ async function saveProfile(e){e.preventDefault();
   body.clear_subscription=$('f_clear_subscription').checked;
   body.hotkey=$('f_hotkey').value;
   body.subscription_auto_hours=parseInt($('f_subscription_auto_hours').value||'0',10);
+  body.route_mode=$('f_route_mode').value;
+  body.fingerprint_enabled=$('f_fingerprint').checked;
   body.auto_switch=$('f_auto_switch').checked;
   body.auto_interval_min=parseInt($('f_auto_interval_min').value||'5',10);
   body.remove_node_ids=[...removeNodeIds];
@@ -3985,10 +4569,26 @@ async function downloadCore(){
   btn.disabled=false}
 
 async function saveSettings(e){e.preventDefault();
-  await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+  try{const d=await api('/api/settings',{method:'POST',
+    headers:{'Content-Type':'application/json'},
     body:JSON.stringify({browser_path:$('s_browser_path').value.trim(),
-                         core_path:$('s_core_path').value.trim()})});
-  dlgSettings.close();toast('已保存');load();return false}
+                         core_path:$('s_core_path').value.trim(),
+                         route_mode:document.querySelector(
+                           'input[name=s_route_mode]:checked').value,
+                         custom_direct_domains:$('s_custom_direct').value,
+                         custom_proxy_domains:$('s_custom_proxy').value})});
+  dlgSettings.close();
+  toast('已保存'+(d.restarted?`,${d.restarted} 个运行中环境已切换分流`:'')
+    +(d.errors&&d.errors.length?'，有环境切换失败:'+d.errors.join(';'):''));
+  load()}catch(err){toast(err.message)}return false}
+async function updateRulesets(){
+  const btn=$('btnRuleset');btn.disabled=true;btn.textContent='更新中…';
+  try{const d=await api('/api/rulesets/update',{method:'POST',timeoutMs:90000});
+    toast(d.ok?'规则集已更新':'规则集更新失败,继续用缓存');
+    if(d.errors&&d.errors.length)toast('有环境重启失败:'+d.errors.join(';'));
+    load()}
+  catch(err){toast(err.message)}
+  btn.disabled=false;btn.textContent='立即更新分流规则集'}
 async function importLinks(e){e.preventDefault();
   try{const d=await api('/api/profiles/import',{method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -4077,6 +4677,12 @@ def main():
         return
     _server = server
     threading.Thread(target=watch_subscription_refresh, daemon=True).start()
+    threading.Thread(target=watch_rulesets, daemon=True).start()
+    try:
+        with _lock:
+            maybe_update_rulesets_async(load_store())
+    except Exception:
+        pass
     threading.Thread(target=watch_global_hotkeys, daemon=True).start()
     url = f"http://{HOST}:{PORT}/"
     print(f"{APP_NAME} v{VERSION} 已启动:{url}")
