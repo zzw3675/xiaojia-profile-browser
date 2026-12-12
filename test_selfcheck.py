@@ -193,6 +193,171 @@ def unit_tests():
     _dump = json.dumps(_pw)
     assert "SECRET_PW" not in _dump and "ANOTHER_SECRET" not in _dump
     assert "password" not in _dump
+    # ---- v0.6.2 公用密码池:校验/结果判定/临时文件覆写删除/分发不落盘
+    _csv = ("name,url,username,password\n"
+            "GitHub,https://github.com,wz,POOL_SECRET_1\n"
+            "Hark,https://hark.com,wz@x.com,POOL_SECRET_2\n")
+    assert app._pw_csv_validate(_csv) == 2
+    for _bad in ("", "a,b,c\n1,2,3\n", "name,url,username,password\n"):
+        try:
+            app._pw_csv_validate(_bad)
+            raise AssertionError("坏 CSV 应被拒绝")
+        except ValueError:
+            pass
+    assert app._pw_import_result("已导入 2 个密码") == "ok"
+    assert app._pw_import_result("2 passwords imported") == "ok"
+    assert app._pw_import_result("导入失败:文件格式不正确") == "fail"
+    assert app._pw_import_result("导入密码 导出密码") is None
+    # 分发:假启动+假 CDP 导入,验证临时 CSV 分发时存在、完后删除,
+    # 密码不进 store/结果,备注只生成网站+账号
+    _pool_store = {"profiles": [
+        {"id": "pool1", "name": "池环境1", "start_url": "hark.com"},
+        {"id": "pool2", "name": "池环境2", "start_url": "hark.com"}]}
+    _seen_tmp = {}
+    _orig = {k: getattr(app, k) for k in
+             ("launch_profile", "is_running", "_cdp_import_passwords",
+              "resolve_browser", "browser_label", "save_store")}
+    try:
+        app.resolve_browser = lambda store: "chrome"
+        app.browser_label = lambda p: "Google Chrome"
+        app.is_running = lambda pid: False
+        app.save_store = lambda store: None
+        def _fake_launch(store, profile, start_url_override=""):
+            app._running[profile["id"]] = {"debug_port": 1}
+        def _fake_cdp(debug_port, csv_path, timeout=60):
+            _seen_tmp["path"] = str(csv_path)
+            _seen_tmp["content"] = Path(csv_path).read_text(encoding="utf-8")
+            return "ok", "已自动导入"
+        app.launch_profile = _fake_launch
+        app._cdp_import_passwords = _fake_cdp
+        _out = app.distribute_password_pool(
+            _pool_store, _csv, ["pool1", "pool2"],
+            sites=[{"url": "https://github.com", "account": "wz",
+                    "password": "POOL_SECRET_1"}])
+    finally:
+        for _k, _v in _orig.items():
+            setattr(app, _k, _v)
+        app._running.pop("pool1", None)
+        app._running.pop("pool2", None)
+    assert _out["rows"] == 2
+    assert [r["status"] for r in _out["results"]] == ["ok", "ok"], _out
+    assert "POOL_SECRET" in _seen_tmp["content"]  # 分发时临时文件确有内容
+    assert not Path(_seen_tmp["path"]).exists(), "临时 CSV 分发完必须删除"
+    assert not list((app.DATA_DIR / "tmp").glob("pwpool-*.csv")), "临时目录不该留明文"
+    _dump = json.dumps(_pool_store) + json.dumps(_out)
+    assert "POOL_SECRET" not in _dump, "密码绝不进配置/结果"
+    assert _pool_store["profiles"][0]["sites"][-1]["account"] == "wz"
+    # 假 CDP 密码页:验证自动导入全流程(点导入->拦截选择框->喂文件->报成功)
+    import hashlib as _hl2
+    import socket as _sk2
+    import threading as _th2
+    _pw_received = []
+    _pw_state = {"fed": False}
+    _pw_srv = _sk2.socket()
+    _pw_srv.setsockopt(_sk2.SOL_SOCKET, _sk2.SO_REUSEADDR, 1)
+    _pw_srv.bind(("127.0.0.1", 0))
+    _pw_srv.listen(5)
+    _pw_port = _pw_srv.getsockname()[1]
+
+    def _ws_frame(payload_bytes):
+        n = len(payload_bytes)
+        if n < 126:
+            return bytes([0x81, n]) + payload_bytes
+        return bytes([0x81, 126]) + n.to_bytes(2, "big") + payload_bytes
+
+    def _fake_pw_cdp():
+        _pw_srv.settimeout(15)
+        try:
+            while True:
+                conn, _ = _pw_srv.accept()
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                if b"/json/list" in data.split(b"\r\n")[0]:
+                    body = json.dumps([{
+                        "id": "pw", "type": "page",
+                        "url": "chrome://password-manager/settings",
+                        "webSocketDebuggerUrl":
+                            f"ws://127.0.0.1:{_pw_port}/devtools/page/pw"
+                    }]).encode()
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 b"Content-Length: " + str(len(body)).encode()
+                                 + b"\r\n\r\n" + body)
+                    conn.close()
+                    continue
+                key = [l.split(":", 1)[1].strip() for l in
+                       data.decode("utf-8", "replace").split("\r\n")
+                       if l.lower().startswith("sec-websocket-key")][0]
+                accept = base64.b64encode(_hl2.sha1(
+                    (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+                ).digest()).decode()
+                conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                              "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                              + accept + "\r\n\r\n").encode())
+                buf = b""
+                conn.settimeout(10)
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while len(buf) >= 2:
+                        length = buf[1] & 0x7F
+                        offset = 2
+                        if length == 126:
+                            if len(buf) < 4:
+                                break
+                            length = int.from_bytes(buf[2:4], "big")
+                            offset = 4
+                        if len(buf) < offset + 4 + length:
+                            break
+                        mask = buf[offset:offset + 4]
+                        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(
+                            buf[offset + 4:offset + 4 + length]))
+                        buf = buf[offset + 4 + length:]
+                        msg = json.loads(payload)
+                        _pw_received.append(msg)
+                        method = msg.get("method", "")
+                        result = {}
+                        if method == "Runtime.evaluate":
+                            expr = msg["params"]["expression"]
+                            if "hasBtn" in expr:
+                                text = ("已导入 2 个密码 完成" if _pw_state["fed"]
+                                        else "导入密码 导出密码")
+                                result = {"result": {"value": {
+                                    "ready": "complete", "text": text,
+                                    "hasBtn": True, "hasFile": False}}}
+                            else:
+                                result = {"result": {"value": True}}
+                        elif method == "DOM.setFileInputFiles":
+                            _pw_state["fed"] = True
+                            _pw_state["files"] = msg["params"]["files"]
+                        conn.sendall(_ws_frame(json.dumps(
+                            {"id": msg["id"], "result": result}).encode()))
+                        if method == "Runtime.evaluate" and \
+                                "btn.click" in msg["params"]["expression"]:
+                            conn.sendall(_ws_frame(json.dumps({
+                                "method": "Page.fileChooserOpened",
+                                "params": {"backendNodeId": 42}}).encode()))
+                conn.close()
+        except Exception:
+            pass
+        finally:
+            _pw_srv.close()
+
+    _th2.Thread(target=_fake_pw_cdp, daemon=True).start()
+    _tmp_csv = Path(tempfile.mkdtemp()) / "pw.csv"
+    _tmp_csv.write_text(_csv, encoding="utf-8")
+    _status, _msg = app._cdp_import_passwords(_pw_port, _tmp_csv, timeout=20)
+    assert _status == "ok", (_status, _msg)
+    assert _pw_state["files"] == [str(_tmp_csv)], _pw_state
+    _methods = [m["method"] for m in _pw_received]
+    assert "Page.setInterceptFileChooserDialog" in _methods, _methods
+    assert "DOM.setFileInputFiles" in _methods, _methods
+    _pw_srv.close()
     # 颜色标记:校验/自动分配不撞色/老环境稳定分配
     assert app.valid_color("#2563EB") == "#2563eb"
     assert app.valid_color("red") == "" and app.valid_color("#12345") == ""
@@ -1094,10 +1259,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.1"
+        assert call("GET", "/api/health")["version"] == "0.6.2"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.1" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.2" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
                      "pointerdown", "centerDialog", "max-height:92dvh",
@@ -1117,6 +1282,27 @@ def main():
                               "password": "SECRET_PW_API"}]})
         assert _r["added"] == 1 and "SECRET_PW_API" not in json.dumps(_r)
         call("DELETE", f"/api/profiles/{_pwp['id']}?wipe=1")
+        # ---- v0.6.2 公用密码池:界面标记+接口校验+无令牌 403
+        for mark in ("dlgPwPool", "openPwPool", "pwPoolDistribute",
+                     "公用密码池", "立刻删除源 CSV"):
+            assert mark in index, f"密码池界面标记缺失:{mark}"
+        for _bad_body in ({"csv_text": "a,b\n1,2", "profile_ids": ["x"]},
+                          {"csv_text": "name,url,username,password\na,b,c,d",
+                           "profile_ids": []}):
+            try:
+                call("POST", "/api/password-pool/distribute", _bad_body)
+                raise AssertionError("坏分发请求应 400")
+            except Exception as e:
+                assert "400" in str(e) or getattr(e, "code", None) == 400, e
+        _req2 = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/api/password-pool/distribute",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(_req2, timeout=5)
+            raise AssertionError("密码池分发无令牌应 403")
+        except Exception as e:
+            assert getattr(e, "code", None) == 403, e
         # ---- v0.6.1 清理缓存接口:统计→确认→清理,登录态保留;全部清理
         _cp2 = call("POST", "/api/profiles", {"name": "缓存接口环境"})["profile"]
         _dir2 = tmp / "data" / "profiles" / _cp2["id"]

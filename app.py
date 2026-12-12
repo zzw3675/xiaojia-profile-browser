@@ -50,7 +50,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -2029,6 +2029,353 @@ def merge_password_sites(profile, rows):
     migrate_profile_sites(profile)
     return added, skipped
 
+# ---------------------------------------------------------------- 公用密码池(v0.6.2)
+# 一份 Chrome 导出的密码 CSV,一次分发到多个环境。安全底线:
+# - CSV 内容只经本机接口进后端内存,写一份随机名临时文件供 Chrome
+#   文件选择器读取(CDP DOM.setFileInputFiles 必须要磁盘路径),
+#   分发完(无论成败)立即覆写删除;绝不进 profiles.json/日志/响应。
+# - 导入动作走 CDP 自动化:打开环境密码管理器设置页 -> 拦截文件
+#   选择框 -> 喂临时 CSV -> 等页面报结果。页面结构对不上/需要输
+#   开机密码/Edge 环境时退半自动:页面已打开,用户自己点「导入
+#   密码」选源 CSV(临时副本照样删,不留明文)。
+PW_POOL_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _pw_csv_validate(csv_text):
+    """校验是 Chrome 导出的密码 CSV,返回数据行数;不对抛 ValueError。
+    只看表头和行数,不解析密码列内容。"""
+    if not isinstance(csv_text, str) or not csv_text.strip():
+        raise ValueError("没收到 CSV 内容")
+    if len(csv_text.encode("utf-8")) > PW_POOL_MAX_BYTES:
+        raise ValueError("CSV 太大(超过 5MB),不像密码导出文件")
+    lines = [ln for ln in csv_text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise ValueError("CSV 里没有密码行")
+    head = [h.strip().strip('"').lower() for h in lines[0].split(",")]
+    if "url" not in head or "username" not in head or "password" not in head:
+        raise ValueError("没认出这是 Chrome 导出的密码 CSV(缺 url/username/password 列)")
+    return len(lines) - 1
+
+
+def _shred_file(path):
+    """覆写后删除临时明文文件(尽力而为,SSD 上不保证物理擦除)。"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r+b") as fh:
+            fh.write(b"\0" * size)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        pass
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class _CdpSession:
+    """最小 CDP 会话:发命令等响应,顺带收集事件(文件选择框等)。"""
+
+    def __init__(self, ws_url):
+        self.sock = _cdp_connect(ws_url)
+        self.sock.settimeout(0.5)
+        self._id = 0
+        self.events = []
+        self._frag = b""
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def _recv_msg(self, deadline):
+        while time.time() < deadline:
+            try:
+                opcode, payload = _ws_recv_frame(self.sock)
+            except socket.timeout:
+                continue
+            if opcode == 0x8:
+                raise ConnectionError("CDP 连接关闭")
+            if opcode in (0x9, 0xA):  # ping/pong 忽略
+                continue
+            if opcode == 0x0:  # 分片续帧
+                self._frag += payload
+                continue
+            if self._frag:
+                payload, self._frag = self._frag + payload, b""
+            try:
+                return json.loads(payload.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+        raise TimeoutError("CDP 等响应超时")
+
+    def call(self, method, params=None, timeout=10):
+        self._id += 1
+        mid = self._id
+        _ws_send_text(self.sock, json.dumps(
+            {"id": mid, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while True:
+            msg = self._recv_msg(deadline)
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(
+                        f"CDP {method} 出错:{msg['error'].get('message', '')}")
+                return msg.get("result") or {}
+            if "method" in msg:
+                self.events.append(msg)
+
+    def wait_event(self, name, timeout=5):
+        deadline = time.time() + timeout
+        while True:
+            for i, ev in enumerate(self.events):
+                if ev.get("method") == name:
+                    return self.events.pop(i)
+            if time.time() >= deadline:
+                return None
+            try:
+                msg = self._recv_msg(deadline)
+            except TimeoutError:
+                return None
+            if "method" in msg:
+                self.events.append(msg)
+
+    def evaluate(self, expression, timeout=10):
+        """Runtime.evaluate 取值;页面 JS 出错抛 RuntimeError。"""
+        r = self.call("Runtime.evaluate",
+                      {"expression": expression, "returnByValue": True},
+                      timeout=timeout)
+        if r.get("exceptionDetails"):
+            raise RuntimeError("页面脚本执行出错")
+        return (r.get("result") or {}).get("value")
+
+
+# 密码管理器是 WebUI + Shadow DOM,普通 querySelector 找不到按钮,
+# 要递归穿 shadowRoot。找「导入密码」按钮(避开「导出」),点它;
+# 顺带报告页面里有没有现成的文件选择 input。
+_PW_SHADOW_WALK = (
+    "const walk=(root,out)=>{for(const el of root.querySelectorAll('*')){"
+    "out.push(el);if(el.shadowRoot)walk(el.shadowRoot,out)}return out};"
+    "const els=walk(document,[]);"
+    "const txt=el=>(el.innerText||el.textContent||'').trim();"
+)
+_PW_PAGE_STATE_JS = (
+    "(()=>{" + _PW_SHADOW_WALK +
+    "const body=els.map(txt).join(' ').slice(0,4000);"
+    "const btn=els.find(el=>/^(导入密码|Import passwords)$/.test(txt(el)))"
+    "||els.find(el=>/^(导入|Import)$/.test(txt(el)));"
+    "const file=els.find(el=>el.tagName==='INPUT'&&el.type==='file');"
+    "return {ready:document.readyState,text:body,"
+    "hasBtn:!!btn,hasFile:!!file}})()"
+)
+_PW_CLICK_IMPORT_JS = (
+    "(()=>{" + _PW_SHADOW_WALK +
+    "const btn=els.find(el=>/^(导入密码|Import passwords)$/.test(txt(el)))"
+    "||els.find(el=>/^(导入|Import)$/.test(txt(el)));"
+    "if(!btn)return false;btn.scrollIntoView();btn.click();return true})()"
+)
+_PW_FILE_INPUT_JS = (
+    "(()=>{" + _PW_SHADOW_WALK +
+    "return els.find(el=>el.tagName==='INPUT'&&el.type==='file')||null})()"
+)
+_PW_CLICK_DONE_JS = (
+    "(()=>{" + _PW_SHADOW_WALK +
+    "const btn=els.find(el=>/^(完成|确定|Done|OK)$/.test(txt(el)));"
+    "if(!btn)return false;btn.click();return true})()"
+)
+
+_PW_OK_RE = re.compile(
+    r"已导入|导入成功|成功导入|imported\s*\d|\d+\s*(个)?密码.*(导入|已保存)"
+    r"|passwords?\s+(were\s+)?imported", re.I)
+_PW_FAIL_RE = re.compile(
+    r"导入失败|无法导入|未能导入|格式不正确|文件.*(无效|损坏)"
+    r"|couldn'?t import|failed to import|invalid file", re.I)
+
+
+def _pw_import_result(text):
+    """从页面文字判断导入结果:'ok' / 'fail' / None(还没出结果)。"""
+    text = text or ""
+    if _PW_OK_RE.search(text):
+        return "ok"
+    if _PW_FAIL_RE.search(text):
+        return "fail"
+    return None
+
+
+def _pw_find_target(debug_port, timeout=30):
+    """等密码管理器设置页标签出现,返回其 webSocketDebuggerUrl。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{debug_port}/json/list",
+                    timeout=2) as r:
+                targets = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            time.sleep(0.5)
+            continue
+        for t in targets:
+            if t.get("type") == "page" and t.get("webSocketDebuggerUrl") \
+                    and "password-manager" in (t.get("url") or ""):
+                return t["webSocketDebuggerUrl"]
+        time.sleep(0.5)
+    return None
+
+
+def _cdp_import_passwords(debug_port, csv_path, timeout=60):
+    """CDP 自动化把 csv_path 导入该环境的 Chrome 密码管理器。
+    返回 (status, message):status = ok / manual(需用户自己选文件)
+    / fail。任何一步对不上都退 manual,不硬撑。"""
+    ws_url = _pw_find_target(debug_port, timeout=30)
+    if not ws_url:
+        return "manual", "密码管理器页面没打开,请在窗口里手动导入"
+    sess = None
+    deadline = time.time() + timeout
+    try:
+        sess = _CdpSession(ws_url)
+        sess.call("Page.enable")
+        sess.call("DOM.enable")
+        try:
+            # 拦截系统文件选择框,点导入后由我们喂文件路径
+            sess.call("Page.setInterceptFileChooserDialog",
+                      {"enabled": True})
+        except Exception:
+            pass
+        # 等页面渲染出导入按钮
+        state = {}
+        while time.time() < deadline:
+            state = sess.evaluate(_PW_PAGE_STATE_JS) or {}
+            if state.get("hasBtn") or state.get("hasFile"):
+                break
+            time.sleep(0.5)
+        if not (state.get("hasBtn") or state.get("hasFile")):
+            return "manual", "没找到「导入密码」按钮,请在打开的页面里手动导入"
+
+        fed = False
+        # 路线一:页面里已有文件 input,直接喂文件
+        if state.get("hasFile"):
+            fed = _pw_feed_file_input(sess, csv_path)
+        # 路线二:点导入按钮,拦截文件选择框喂文件
+        if not fed:
+            if not sess.evaluate(_PW_CLICK_IMPORT_JS):
+                return "manual", "点「导入密码」没成功,请在打开的页面里手动导入"
+            ev = sess.wait_event("Page.fileChooserOpened", timeout=6)
+            node_id = ((ev or {}).get("params") or {}).get("backendNodeId")
+            if node_id:
+                sess.call("DOM.setFileInputFiles",
+                          {"files": [str(csv_path)], "backendNodeId": node_id})
+                fed = True
+            else:
+                # 选择框没拦截到,可能动态生成了 file input,再试路线一
+                for _ in range(10):
+                    if _pw_feed_file_input(sess, csv_path):
+                        fed = True
+                        break
+                    time.sleep(0.5)
+        if not fed:
+            return "manual", ("文件选择框没接住,请在打开的页面里点"
+                              "「导入密码」自己选源 CSV")
+        # 等页面报结果
+        while time.time() < deadline:
+            state = sess.evaluate(_PW_PAGE_STATE_JS) or {}
+            verdict = _pw_import_result(state.get("text", ""))
+            if verdict == "ok":
+                try:
+                    sess.evaluate(_PW_CLICK_DONE_JS)
+                except Exception:
+                    pass
+                return "ok", "已自动导入"
+            if verdict == "fail":
+                return "fail", "Chrome 报告导入失败(文件格式或内容有问题)"
+            time.sleep(0.8)
+        return "manual", ("文件已选好但没等到结果,请看窗口里 Chrome "
+                          "的提示确认是否导入成功")
+    except Exception as e:
+        return "manual", f"自动导入没走通({e}),请在打开的页面里手动导入"
+    finally:
+        if sess:
+            sess.close()
+
+
+def _pw_feed_file_input(sess, csv_path):
+    """找页面里的 file input 并喂文件;找不到返回 False。"""
+    try:
+        r = sess.call("Runtime.evaluate",
+                      {"expression": _PW_FILE_INPUT_JS,
+                       "returnByValue": False})
+        object_id = (r.get("result") or {}).get("objectId")
+        if not object_id:
+            return False
+        sess.call("DOM.setFileInputFiles",
+                  {"files": [str(csv_path)], "objectId": object_id})
+        return True
+    except Exception:
+        return False
+
+
+def distribute_password_pool(store, csv_text, profile_ids, sites=None):
+    """公用密码池:一份 CSV 分发到勾选的多个环境,逐个自动导入。
+    sites 可选:前端已提取的网站+账号(不含密码),顺带生成备注行。
+    返回 {rows, results:[{id,name,status,message}]}。"""
+    rows = _pw_csv_validate(csv_text)
+    ids = [str(x) for x in (profile_ids or [])]
+    if not ids:
+        raise ValueError("没勾选要分发的环境")
+    by_id = {p["id"]: p for p in store["profiles"]}
+    targets = [by_id[i] for i in ids if i in by_id]
+    if not targets:
+        raise ValueError("勾选的环境不存在")
+    tmp_dir = DATA_DIR / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = tmp_dir / f"pwpool-{uuid.uuid4().hex}.csv"
+    results = []
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(csv_text)
+        is_edge = "edge" in browser_label(resolve_browser(store)).lower()
+        for profile in targets:
+            item = {"id": profile["id"], "name": profile["name"]}
+            try:
+                if is_edge:
+                    # Edge 密码导入页结构不同,不自动化,开页手动选
+                    open_password_import(store, profile)
+                    item.update(status="manual",
+                                message="Edge 环境:已打开导入页,请自己选源 CSV")
+                else:
+                    if is_running(profile["id"]):
+                        entry = _running[profile["id"]]
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{entry['debug_port']}"
+                            "/json/new?" + quote(PASSWORD_IMPORT_URL, safe=""),
+                            method="PUT")
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            r.read()
+                        debug_port = entry["debug_port"]
+                    else:
+                        launch_profile(
+                            store, profile,
+                            start_url_override=PASSWORD_IMPORT_URL)
+                        debug_port = _running[profile["id"]]["debug_port"]
+                    status, message = _cdp_import_passwords(
+                        debug_port, tmp_path)
+                    item.update(status=status, message=message)
+            except Exception as e:
+                item.update(status="fail", message=str(e))
+            if sites and item["status"] in ("ok", "manual"):
+                with _lock:
+                    added, _ = merge_password_sites(profile, sites)
+                    if added:
+                        save_store(store)
+                if added:
+                    item["message"] += f";备注新增 {added} 行"
+            results.append(item)
+    finally:
+        _shred_file(tmp_path)
+        csv_text = ""  # 内存里的明文引用尽早放掉
+    return {"rows": rows, "results": results}
+
 
 # ---------------------------------------------------------------- 节点测速
 # 测速目标:generate_204 测通断/延迟,ip-api 查出口 IP+归属(失败降级
@@ -3981,6 +4328,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "created": len(created),
                                  "profiles": [public_profile(p) for p in created],
                                  "errors": errors})
+            elif path == "/api/password-pool/distribute":
+                # 公用密码池:CSV 只进内存+临时文件,分发完覆写删除,
+                # 不落盘不回显(见 distribute_password_pool)
+                with _lock:
+                    store = load_store()
+                result = distribute_password_pool(
+                    store, body.get("csv_text", ""),
+                    body.get("profile_ids"), body.get("sites"))
+                self._send_json({"ok": True, **result})
             elif path == "/api/groups/action":
                 action = str(body.get("action", ""))
                 if action not in ("launch", "stop"):
@@ -4327,6 +4683,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn-ghost" onclick="exportBackup()">导出备份</button>
 <button class="btn-ghost" onclick="document.getElementById('importFile').click()">导入备份</button>
 <button class="btn-ghost" onclick="clearAllCache(this)">清理全部缓存</button>
+<button class="btn-ghost" onclick="openPwPool()">公用密码池</button>
 <input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
 <button class="btn" onclick="openForm()">＋ 新建环境</button>
 <button class="btn-exit" onclick="shutdownApp()">退出</button></div>
@@ -4449,6 +4806,22 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button type="button" class="btn-ghost" onclick="document.getElementById('pwCsvFile').click()">选择 CSV 生成备注</button>
 <input type="file" id="pwCsvFile" accept=".csv,text/csv" style="display:none" onchange="pwCsvSites(this)">
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgPw.close()">关闭</button></div></form></dialog>
+<dialog id="dlgPwPool" class="mid"><form class="form" method="dialog">
+<div class="dlg-head"><h2>公用密码池 · 一键分发</h2><p class="hint">一份 CSV 导一次,分发到勾选的多个环境</p><button type="button" class="dlg-x" title="关闭" onclick="closePwPool()">✕</button></div>
+<p class="hint" style="line-height:1.9">
+<b>第 1 步 · 导出:</b>在日常 Chrome「设置 → 自动填充和密码 → Google 密码管理器 → 设置」点「导出密码」,保存 CSV(会要求输开机密码)。<br>
+<b>第 2 步 · 选文件:</b>点下面选刚导出的 CSV,勾选要分发的环境,点「开始分发」。工具逐个打开环境自动导入;个别环境没自动走通会打开导入页,自己点「导入密码」选源 CSV 即可。<br>
+<b>第 3 步 · 删文件:</b>分发完<b style="color:#dc2626">立刻删除源 CSV</b>——明文,谁拿到谁就有全部密码,回收站也清掉。</p>
+<p class="hint">安全:CSV 只在本页面内存里读,分发时经本机接口写一份临时文件喂给 Chrome,分发完立即覆写删除;不存进配置、不回显。Edge 环境退半自动(开页自己选文件)。</p>
+<button type="button" class="btn-ghost" onclick="document.getElementById('pwPoolFile').click()">选择导出的 CSV</button>
+<input type="file" id="pwPoolFile" accept=".csv,text/csv" style="display:none" onchange="pwPoolPick(this)">
+<p class="hint" id="pwPoolInfo">还没选文件</p>
+<label>分发到这些环境(默认全选)</label>
+<div class="nodelist" id="pwPoolEnvs"></div>
+<label class="checkrow"><input type="checkbox" id="pwPoolSites" checked>顺便给每个环境生成网站+账号备注行(只取网站和账号,不含密码)</label>
+<div id="pwPoolResults"></div>
+<div class="foot"><button type="button" class="btn-ghost" onclick="closePwPool()">关闭</button>
+<button type="button" class="btn" id="btnPwPoolGo" onclick="pwPoolDistribute(this)" disabled>开始分发</button></div></form></dialog>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
@@ -4683,6 +5056,53 @@ async function pwCsvSites(input){
       headers:{'Content-Type':'application/json'},body:JSON.stringify({sites})});
     toast(`备注已生成:新增 ${d.added} 行,跳过 ${d.skipped} 行(重复或超 20 行上限)。记得删除 CSV 明文文件!`);
     dlgPw.close();load()}catch(e){toast(e.message)}}
+let pwPoolCsv='',pwPoolSiteRows=[];
+function openPwPool(){
+  $('pwPoolEnvs').innerHTML=profiles.length?profiles.map(p=>
+    `<label class="checkrow"><input type="checkbox" class="pwPoolEnv" value="${p.id}" checked>${esc(p.name)}${p.group?' · '+esc(p.group):''}</label>`).join('')
+    :'<p class="hint">还没有环境,先新建环境</p>';
+  $('pwPoolResults').innerHTML='';
+  dlgPwPool.showModal()}
+function closePwPool(){pwPoolCsv='';pwPoolSiteRows=[];  // 明文只留页面内存,关弹窗即清
+  $('pwPoolInfo').textContent='还没选文件';$('btnPwPoolGo').disabled=true;
+  dlgPwPool.close()}
+async function pwPoolPick(input){
+  const file=input.files[0];input.value='';if(!file)return;
+  try{const text=await file.text();
+    const rows=parseCsvRows(text);
+    if(rows.length<2)throw new Error('CSV 里没有密码行');
+    const head=rows[0].map(h=>h.trim().toLowerCase());
+    const iu=head.indexOf('url'),inm=head.indexOf('name'),
+          iuser=head.indexOf('username'),ipw=head.indexOf('password');
+    if(iu<0||iuser<0||ipw<0)throw new Error('没认出这是 Chrome 导出的密码 CSV(缺 url/username/password 列)');
+    pwPoolCsv=text;
+    // 备注行只提取网站+账号;密码列不进备注
+    pwPoolSiteRows=rows.slice(1).map(r=>({url:(r[iu]||r[inm]||'').trim(),
+      account:(r[iuser]||'').trim()})).filter(s=>s.url);
+    $('pwPoolInfo').textContent=`已选 ${file.name}:共 ${rows.length-1} 条密码`;
+    $('btnPwPoolGo').disabled=false;
+  }catch(e){pwPoolCsv='';toast(e.message)}}
+async function pwPoolDistribute(btn){
+  const ids=[...document.querySelectorAll('.pwPoolEnv:checked')].map(x=>x.value);
+  if(!pwPoolCsv){toast('先选导出的 CSV');return}
+  if(!ids.length){toast('至少勾选一个环境');return}
+  if(!confirm(`把这份密码分发到 ${ids.length} 个环境?\n会逐个打开环境窗口自动导入,个别没走通的要自己在窗口里选源 CSV。`))return;
+  btn.disabled=true;btn.textContent='分发中…(逐个环境导入,别关弹窗)';
+  $('pwPoolResults').innerHTML='<p class="hint">分发中…</p>';
+  try{const d=await api('/api/password-pool/distribute',{method:'POST',
+      timeoutMs:120000+ids.length*90000,
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({csv_text:pwPoolCsv,profile_ids:ids,
+        sites:$('pwPoolSites').checked?pwPoolSiteRows:null})});
+    const mark={ok:'✔',manual:'⚠ 需手动',fail:'✘'};
+    $('pwPoolResults').innerHTML='<div class="sect">分发结果</div>'
+      +d.results.map(r=>`<p class="hint">${mark[r.status]||''} ${esc(r.name)}:${esc(r.message)}</p>`).join('')
+      +'<p class="hint"><b style="color:#dc2626">现在立刻删除源 CSV 明文文件,回收站也清掉!</b></p>';
+    toast('分发完成,记得删除源 CSV!');
+  }catch(e){$('pwPoolResults').innerHTML=`<p class="hint">分发失败:${esc(e.message)}</p>`}
+  finally{pwPoolCsv='';pwPoolSiteRows=[];  // 分发完页面内存里的明文也清掉
+    $('pwPoolInfo').textContent='已分发,明文已从页面内存清除;要再分发重新选文件';
+    btn.disabled=true;btn.textContent='开始分发';load()}}
 async function groupAct(group,action){
   try{const d=await api('/api/groups/action',{method:'POST',
     headers:{'Content-Type':'application/json'},
