@@ -5,10 +5,13 @@
 
 本地运行的多账号隔离管理器:每个"环境"是一个独立的 Chrome/Edge
 --user-data-dir 目录,Cookie / 登录态 / 缓存互不干扰,可各绑代理。
+也支持粘贴节点分享链接(vless/trojan/ss/hysteria2),自动起本地
+sing-box/xray 核心转换成 SOCKS5,每环境各走各的节点。
 
 安全底线:
-- 只监听 127.0.0.1,不对外提供服务
-- 不存账号密码 / TOTP(干脆不做密码保险库)
+- 只监听 127.0.0.1,不对外提供服务(节点核心的本地入站同样只听 127.0.0.1)
+- 不存账号密码 / TOTP(干脆不做密码保险库);节点链接含密钥,只存本地
+  配置文件(权限收紧 600),界面打码,接口不回显
 - 不联网上报、无遥测、无自动更新
 - 配置只存本地 JSON(data/profiles.json)
 
@@ -31,10 +34,10 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -42,11 +45,13 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("XPB_DATA_DIR", BASE_DIR / "data"))
 PROFILES_FILE = DATA_DIR / "profiles.json"
 PROFILES_ROOT = DATA_DIR / "profiles"
+CORES_DIR = DATA_DIR / "cores"  # 节点核心的临时配置(含密钥,600,停环境即删)
 # 每次启动随机生成,只注入本机管理页;防任意网页跨站调用本地接口(CSRF/DNS rebinding)
 API_TOKEN = os.environ.get("XPB_TOKEN") or secrets.token_urlsafe(32)
 
 _lock = threading.Lock()
-_running = {}  # profile_id -> (subprocess.Popen, debug_port)
+# profile_id -> {"proc", "debug_port", "core_proc", "core_port", "core_config", "core_log"}
+_running = {}
 
 
 # ---------------------------------------------------------------- 数据层
@@ -58,29 +63,88 @@ def load_store():
                 return data
         except Exception:
             pass
-    return {"browser_path": "", "profiles": []}
+    return {"browser_path": "", "core_path": "", "profiles": []}
+
+
+def _chmod_private(path):
+    """配置文件含节点密钥,POSIX 下收紧到 600(Windows 无此概念,靠目录权限)。"""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def save_store(store):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = PROFILES_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+    _chmod_private(tmp)
     tmp.replace(PROFILES_FILE)
+    _chmod_private(PROFILES_FILE)
 
 
 def sanitize_profile(raw, existing=None):
+    """整理环境字段。代理与节点链接二选一:
+    proxy_mode=none/manual/node 明确指定;不带 proxy_mode 时按传入字段推断
+    (传了非空 node_link 用节点,传了非空 proxy 用手填代理)。
+    节点链接非法抛 ValueError(不回显链接内容)。"""
     p = dict(existing or {})
     p["name"] = str(raw.get("name", p.get("name", "未命名环境"))).strip()[:60] or "未命名环境"
     p["start_url"] = str(raw.get("start_url", p.get("start_url", ""))).strip()
-    p["proxy"] = str(raw.get("proxy", p.get("proxy", ""))).strip()
     p["lang"] = str(raw.get("lang", p.get("lang", ""))).strip()
     p["timezone"] = str(raw.get("timezone", p.get("timezone", ""))).strip()
     p["user_agent"] = str(raw.get("user_agent", p.get("user_agent", ""))).strip()
     p["note"] = str(raw.get("note", p.get("note", ""))).strip()[:200]
+
+    mode = str(raw.get("proxy_mode", "")).strip().lower()
+    new_link = str(raw.get("node_link", "")).strip() if "node_link" in raw else None
+    if mode == "none":
+        p["proxy"] = ""
+        p["node_link"] = ""
+    elif mode == "manual":
+        p["proxy"] = str(raw.get("proxy", "")).strip()
+        p["node_link"] = ""
+    elif mode == "node":
+        p["proxy"] = ""
+        if new_link:
+            p["node_link"] = new_link
+        elif not p.get("node_link"):
+            raise ValueError("选了节点链接模式,但没填节点链接")
+        # new_link 为空且已有节点:保留原节点(界面打码不回填)
+    elif new_link is not None:
+        p["node_link"] = new_link
+        if new_link:
+            p["proxy"] = ""
+        elif "proxy" in raw:
+            p["proxy"] = str(raw.get("proxy", "")).strip()
+    elif "proxy" in raw:
+        p["proxy"] = str(raw.get("proxy", "")).strip()
+        if p["proxy"]:
+            p["node_link"] = ""
+    p.setdefault("proxy", "")
+    p.setdefault("node_link", "")
+
+    if p["node_link"]:
+        node = parse_node_link(p["node_link"])  # 非法抛 ValueError
+        p["node_name"] = node["name"]
+        p["node_protocol"] = node["protocol"]
+    else:
+        p["node_name"] = ""
+        p["node_protocol"] = ""
     if "id" not in p:
         p["id"] = uuid.uuid4().hex[:12]
         p["created_at"] = int(time.time())
     return p
+
+
+def public_profile(p, running=False):
+    """给界面的环境表示:节点链接含密钥,绝不回显,只给协议与名称。"""
+    out = {k: v for k, v in p.items() if k != "node_link"}
+    out["has_node"] = bool(p.get("node_link"))
+    out.setdefault("node_name", "")
+    out.setdefault("node_protocol", "")
+    out["running"] = running
+    return out
 
 
 # ---------------------------------------------------------------- 浏览器探测
@@ -143,6 +207,398 @@ def resolve_browser(store):
     return found[0][1] if found else ""
 
 
+# ---------------------------------------------------------------- 节点链接解析
+SUPPORTED_SCHEMES = {"vless", "trojan", "ss", "hysteria2", "hy2"}
+
+
+def _b64decode_text(s):
+    s = s.strip()
+    s += "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s).decode("utf-8")
+
+
+def _parse_host_port(hostport):
+    u = urlparse("//" + hostport)
+    if not u.hostname or not u.port:
+        raise ValueError("节点链接缺服务器地址或端口")
+    return u.hostname, u.port
+
+
+def parse_node_link(link):
+    """解析分享链接,返回节点 dict。非法抛 ValueError(不回显链接内容)。
+    支持 vless:// trojan:// ss://(SIP002/旧式/SS2022) hysteria2:// hy2://"""
+    link = (link or "").strip()
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://", link)
+    if not m or m.group(1).lower() not in SUPPORTED_SCHEMES:
+        raise ValueError("不支持的节点链接,只支持 vless:// trojan:// ss:// hysteria2://")
+    scheme = m.group(1).lower()
+    protocol = "hysteria2" if scheme == "hy2" else scheme
+    rest = link[m.end():]
+    name = ""
+    if "#" in rest:
+        rest, frag = rest.split("#", 1)
+        name = unquote(frag).strip()
+    query = ""
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+    params = {k: v[0] for k, v in parse_qs(query).items()}
+    node = {"protocol": protocol, "name": name[:80], "params": params}
+
+    if protocol == "ss":
+        if "@" in rest:
+            userinfo, hostport = rest.rsplit("@", 1)
+            if ":" in userinfo:  # 明文 method:password(SS2022 常见)
+                method, password = userinfo.split(":", 1)
+                method, password = unquote(method), unquote(password)
+            else:  # SIP002:base64(method:password)
+                try:
+                    decoded = _b64decode_text(unquote(userinfo))
+                except Exception:
+                    raise ValueError("ss 链接的账号部分解码失败")
+                if ":" not in decoded:
+                    raise ValueError("ss 链接缺加密方式或密码")
+                method, password = decoded.split(":", 1)
+            server, port = _parse_host_port(hostport)
+        else:  # 旧式:ss://base64(method:password@host:port)
+            try:
+                decoded = _b64decode_text(rest)
+            except Exception:
+                raise ValueError("ss 链接解码失败")
+            if "@" not in decoded or ":" not in decoded.rsplit("@", 1)[0]:
+                raise ValueError("ss 链接格式不对")
+            cred, hostport = decoded.rsplit("@", 1)
+            method, password = cred.split(":", 1)
+            server, port = _parse_host_port(hostport)
+        if not method or not password:
+            raise ValueError("ss 链接缺加密方式或密码")
+        node.update(server=server, port=port, method=method, password=password)
+        return node
+
+    u = urlparse("//" + rest)
+    if not u.hostname:
+        raise ValueError("节点链接缺服务器地址")
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError("节点链接端口不对")
+    if not port or not (1 <= port <= 65535):
+        raise ValueError("节点链接缺端口或端口不对")
+    username = unquote(u.username or "")
+    password = unquote(u.password or "")
+    node.update(server=u.hostname, port=port)
+    if protocol == "vless":
+        if not username:
+            raise ValueError("vless 链接缺 UUID")
+        node["uuid"] = username
+    elif protocol == "trojan":
+        cred = f"{username}:{password}" if password else username
+        if not cred:
+            raise ValueError("trojan 链接缺密码")
+        node["password"] = cred
+    elif protocol == "hysteria2":
+        cred = f"{username}:{password}" if password else username
+        if not cred:
+            raise ValueError("hysteria2 链接缺认证密码")
+        node["password"] = cred
+    return node
+
+
+def _truthy(v):
+    return str(v).strip().lower() in ("1", "true", "yes")
+
+
+def _tls_params(node):
+    p = node["params"]
+    security = (p.get("security") or "").lower()
+    if node["protocol"] == "trojan" and not security:
+        security = "tls"
+    if node["protocol"] == "hysteria2":
+        security = "tls"
+    return {
+        "security": security,
+        "sni": p.get("sni") or p.get("peer") or "",
+        "fp": p.get("fp") or "",
+        "alpn": [a for a in (p.get("alpn") or "").split(",") if a],
+        "insecure": _truthy(p.get("allowInsecure") or p.get("insecure") or ""),
+        "pbk": p.get("pbk") or "",
+        "sid": p.get("sid") or "",
+        "spx": p.get("spx") or "",
+    }
+
+
+# ---------------------------------------------------------------- 核心配置生成
+def _singbox_transport(node):
+    p = node["params"]
+    net = (p.get("type") or "tcp").lower()
+    if net in ("tcp", "none", ""):
+        return None
+    if net == "ws":
+        t = {"type": "ws", "path": p.get("path") or "/"}
+        if p.get("host"):
+            t["headers"] = {"Host": p["host"]}
+        return t
+    if net == "grpc":
+        return {"type": "grpc", "service_name": p.get("serviceName") or ""}
+    if net in ("http", "h2"):
+        t = {"type": "http", "path": p.get("path") or "/"}
+        if p.get("host"):
+            t["host"] = [p["host"]]
+        return t
+    if net == "httpupgrade":
+        t = {"type": "httpupgrade", "path": p.get("path") or "/"}
+        if p.get("host"):
+            t["host"] = p["host"]
+        return t
+    raise ValueError(f"sing-box 不支持 {net} 传输,请换 xray 核心或换节点")
+
+
+def build_singbox_config(node, local_port):
+    p, tls = node["params"], _tls_params(node)
+    out = {"type": node["protocol"], "tag": "proxy",
+           "server": node["server"], "server_port": node["port"]}
+    proto = node["protocol"]
+    if proto == "vless":
+        out["uuid"] = node["uuid"]
+        if p.get("flow"):
+            out["flow"] = p["flow"]
+    elif proto == "trojan":
+        out["password"] = node["password"]
+    elif proto == "ss":
+        out["type"] = "shadowsocks"
+        out["method"] = node["method"]
+        out["password"] = node["password"]
+        if p.get("plugin"):
+            plugin = p["plugin"]
+            if ";" in plugin:
+                plugin, opts = plugin.split(";", 1)
+                out["plugin_opts"] = opts
+            out["plugin"] = plugin
+    elif proto == "hysteria2":
+        out["password"] = node["password"]
+        if p.get("obfs"):
+            out["obfs"] = {"type": p["obfs"], "password": p.get("obfs-password", "")}
+        for key, field in (("up", "up_mbps"), ("down", "down_mbps")):
+            if p.get(key):
+                try:
+                    out[field] = int(re.sub(r"\D", "", p[key]) or 0)
+                except ValueError:
+                    pass
+        if p.get("mport"):  # 端口跳跃:20000-30000 -> server_ports
+            out["server_ports"] = [p["mport"].replace("-", ":")]
+            out.pop("server_port", None)
+    if proto in ("vless", "trojan"):
+        transport = _singbox_transport(node)
+        if transport:
+            out["transport"] = transport
+    if tls["security"] in ("tls", "reality"):
+        t = {"enabled": True, "server_name": tls["sni"] or node["server"]}
+        if tls["insecure"]:
+            t["insecure"] = True
+        if tls["alpn"]:
+            t["alpn"] = tls["alpn"]
+        if tls["fp"]:
+            t["utls"] = {"enabled": True, "fingerprint": tls["fp"]}
+        if tls["security"] == "reality":
+            if not tls["pbk"]:
+                raise ValueError("Reality 节点缺 pbk 公钥")
+            t["reality"] = {"enabled": True, "public_key": tls["pbk"],
+                            "short_id": tls["sid"]}
+        out["tls"] = t
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [{"type": "socks", "tag": "in",
+                      "listen": "127.0.0.1", "listen_port": local_port}],
+        "outbounds": [out, {"type": "direct", "tag": "direct"}],
+        "route": {"final": "proxy"},
+    }
+
+
+def build_xray_config(node, local_port):
+    p, tls = node["params"], _tls_params(node)
+    proto = node["protocol"]
+    if proto == "hysteria2":
+        raise ValueError("xray 不支持 hysteria2,请改用 sing-box 核心")
+    if proto == "vless":
+        user = {"id": node["uuid"], "encryption": "none"}
+        if p.get("flow"):
+            user["flow"] = p["flow"]
+        settings = {"vnext": [{"address": node["server"], "port": node["port"],
+                               "users": [user]}]}
+    elif proto == "trojan":
+        settings = {"servers": [{"address": node["server"], "port": node["port"],
+                                 "password": node["password"]}]}
+    else:  # ss
+        settings = {"servers": [{"address": node["server"], "port": node["port"],
+                                 "method": node["method"], "password": node["password"]}]}
+    outbound = {"tag": "proxy", "protocol": proto if proto != "ss" else "shadowsocks",
+                "settings": settings}
+    if proto in ("vless", "trojan"):
+        net = (p.get("type") or "tcp").lower()
+        if net == "h2":
+            net = "http"
+        if net not in ("tcp", "ws", "grpc", "http", "xhttp", "httpupgrade", "kcp"):
+            raise ValueError(f"xray 不支持 {net} 传输")
+        stream = {"network": net, "security": tls["security"] or "none"}
+        if tls["security"] == "tls":
+            ts = {"serverName": tls["sni"] or node["server"]}
+            if tls["insecure"]:
+                ts["allowInsecure"] = True
+            if tls["fp"]:
+                ts["fingerprint"] = tls["fp"]
+            if tls["alpn"]:
+                ts["alpn"] = tls["alpn"]
+            stream["tlsSettings"] = ts
+        elif tls["security"] == "reality":
+            if not tls["pbk"]:
+                raise ValueError("Reality 节点缺 pbk 公钥")
+            stream["realitySettings"] = {
+                "serverName": tls["sni"] or node["server"],
+                "fingerprint": tls["fp"] or "chrome",
+                "publicKey": tls["pbk"], "shortId": tls["sid"],
+                "spiderX": tls["spx"] or "/"}
+        if net == "ws":
+            ws = {"path": p.get("path") or "/"}
+            if p.get("host"):
+                ws["headers"] = {"Host": p["host"]}
+            stream["wsSettings"] = ws
+        elif net == "grpc":
+            stream["grpcSettings"] = {"serviceName": p.get("serviceName") or ""}
+        elif net == "http":
+            hs = {"path": p.get("path") or "/"}
+            if p.get("host"):
+                hs["host"] = [p["host"]]
+            stream["httpSettings"] = hs
+        elif net == "xhttp":
+            xs = {"path": p.get("path") or "/", "mode": p.get("mode") or "auto"}
+            if p.get("host"):
+                xs["host"] = p["host"]
+            stream["xhttpSettings"] = xs
+        elif net == "httpupgrade":
+            stream["httpupgradeSettings"] = {"path": p.get("path") or "/",
+                                             "host": p.get("host") or ""}
+        outbound["streamSettings"] = stream
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "127.0.0.1", "port": local_port,
+                      "protocol": "socks", "settings": {"udp": True}}],
+        "outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}],
+    }
+
+
+def build_core_config(core_type, node, local_port):
+    if core_type == "sing-box":
+        return build_singbox_config(node, local_port)
+    if core_type == "xray":
+        return build_xray_config(node, local_port)
+    raise ValueError("认不出核心类型,请用 sing-box 或 xray")
+
+
+# ---------------------------------------------------------------- 核心探测与进程
+CORE_DOWNLOAD_HINT = ("没找到 sing-box/xray 核心。请下载 sing-box"
+                      "(https://github.com/SagerNet/sing-box/releases)或 xray"
+                      "(https://github.com/XTLS/Xray-core/releases),把可执行文件放进"
+                      "本工具目录的 bin/ 文件夹,或在设置里填核心路径")
+
+
+def _core_type_of(path):
+    name = Path(path).name.lower()
+    if "sing" in name:
+        return "sing-box"
+    if "xray" in name:
+        return "xray"
+    return ""
+
+
+def detect_core(store):
+    """返回 (核心类型, 路径);找不到返回 ('', '')。优先 sing-box(支持 hy2)。"""
+    custom = (store.get("core_path") or "").strip() or os.environ.get("XPB_CORE_PATH", "")
+    if custom and os.path.isfile(custom):
+        ctype = _core_type_of(custom)
+        if not ctype:  # 用户自填的异名文件,跑 version 认一下
+            try:
+                out = subprocess.run([custom, "version"], capture_output=True,
+                                     text=True, timeout=3).stdout.lower()
+                ctype = "sing-box" if "sing-box" in out else ("xray" if "xray" in out else "")
+            except Exception:
+                ctype = ""
+        return ctype, custom
+    exe = ".exe" if sys.platform.startswith("win") else ""
+    for ctype, fname in (("sing-box", "sing-box" + exe), ("xray", "xray" + exe)):
+        for folder in (BASE_DIR / "bin", BASE_DIR, DATA_DIR / "bin"):
+            cand = folder / fname
+            if cand.is_file():
+                return ctype, str(cand)
+        found = shutil.which(fname[:-4] if exe else fname)
+        if found:
+            return ctype, found
+    return "", ""
+
+
+def start_core(store, profile, node):
+    """起本地核心进程,返回 (proc, 本地端口, 配置文件, 日志句柄)。"""
+    core_type, core_path = detect_core(store)
+    if not core_path:
+        raise RuntimeError(CORE_DOWNLOAD_HINT)
+    if not core_type:
+        raise RuntimeError("认不出核心类型,请确认填的是 sing-box 或 xray 的可执行文件")
+    local_port = alloc_debug_port()
+    try:
+        config = build_core_config(core_type, node, local_port)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+    CORES_DIR.mkdir(parents=True, exist_ok=True)
+    config_file = CORES_DIR / f"{profile['id']}.json"
+    config_file.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    _chmod_private(config_file)
+    log_file = CORES_DIR / f"{profile['id']}.log"
+    log_fh = open(log_file, "wb")
+    _chmod_private(log_file)
+    kwargs = {"stdout": log_fh, "stderr": subprocess.STDOUT}
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen([core_path, "run", "-c", str(config_file)], **kwargs)
+    except OSError as e:
+        log_fh.close()
+        config_file.unlink(missing_ok=True)
+        raise RuntimeError(f"核心启动失败:{e}")
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", local_port), timeout=0.5):
+                return proc, local_port, config_file, log_fh
+        except OSError:
+            time.sleep(0.2)
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    log_fh.close()
+    config_file.unlink(missing_ok=True)
+    raise RuntimeError(f"核心没起来(节点或配置可能有问题),日志看 {log_file}")
+
+
+def _stop_core(entry):
+    proc = entry.get("core_proc")
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    if entry.get("core_log"):
+        try:
+            entry["core_log"].close()
+        except Exception:
+            pass
+    if entry.get("core_config"):
+        Path(entry["core_config"]).unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------- 启动命令
 def alloc_debug_port():
     """找一个空闲的本机端口给 CDP,避免多环境端口撞车。"""
@@ -151,8 +607,9 @@ def alloc_debug_port():
         return sock.getsockname()[1]
 
 
-def build_command(browser_path, profile, debug_port):
-    """拼启动命令(纯函数,方便自检)。"""
+def build_command(browser_path, profile, debug_port, effective_proxy=None):
+    """拼启动命令(纯函数,方便自检)。effective_proxy 是实际用的代理
+    (节点模式下是本地核心的 socks5 入口),不传则用手填代理。"""
     user_data_dir = PROFILES_ROOT / profile["id"]
     cmd = [
         browser_path,
@@ -162,7 +619,7 @@ def build_command(browser_path, profile, debug_port):
         f"--remote-debugging-port={debug_port}",
         "--remote-debugging-address=127.0.0.1",
     ]
-    proxy = profile.get("proxy", "")
+    proxy = effective_proxy if effective_proxy is not None else profile.get("proxy", "")
     if proxy:
         cmd.append(f"--proxy-server={proxy}")
         # 防 WebRTC 泄漏真实 IP(走代理时)
@@ -181,7 +638,14 @@ def build_command(browser_path, profile, debug_port):
 
 def is_running(profile_id):
     entry = _running.get(profile_id)
-    return bool(entry and entry[0].poll() is None)
+    if not entry:
+        return False
+    if entry["proc"].poll() is None:
+        return True
+    # 浏览器自己关了:顺手收掉节点核心,别留孤儿进程
+    _running.pop(profile_id, None)
+    _stop_core(entry)
+    return False
 
 
 def launch_profile(store, profile):
@@ -191,13 +655,29 @@ def launch_profile(store, profile):
     if is_running(profile["id"]):
         raise RuntimeError("这个环境已经在运行了")
     (PROFILES_ROOT / profile["id"]).mkdir(parents=True, exist_ok=True)
+    entry = {"core_proc": None, "core_port": None, "core_config": None, "core_log": None}
+    effective_proxy = None
+    if profile.get("node_link"):
+        try:
+            node = parse_node_link(profile["node_link"])
+        except ValueError as e:
+            raise RuntimeError(str(e))
+        core_proc, core_port, config_file, log_fh = start_core(store, profile, node)
+        entry.update(core_proc=core_proc, core_port=core_port,
+                     core_config=config_file, core_log=log_fh)
+        effective_proxy = f"socks5://127.0.0.1:{core_port}"
     debug_port = alloc_debug_port()
-    cmd = build_command(browser, profile, debug_port)
+    cmd = build_command(browser, profile, debug_port, effective_proxy)
     kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen(cmd, **kwargs)
-    _running[profile["id"]] = (proc, debug_port)
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except OSError as e:
+        _stop_core(entry)
+        raise RuntimeError(f"浏览器启动失败:{e}")
+    entry.update(proc=proc, debug_port=debug_port)
+    _running[profile["id"]] = entry
     if profile.get("timezone"):
         threading.Thread(target=apply_timezone, args=(profile, debug_port), daemon=True).start()
     return cmd
@@ -207,8 +687,9 @@ def stop_profile(profile_id):
     entry = _running.pop(profile_id, None)
     if not entry:
         return False
-    proc, debug_port = entry
+    proc, debug_port = entry["proc"], entry["debug_port"]
     if proc.poll() is not None:
+        _stop_core(entry)
         return False
     # 先试 CDP Browser.close 优雅退出(保住登录态落盘),不行再 terminate
     try:
@@ -226,6 +707,7 @@ def stop_profile(profile_id):
                 _ws_send_text(sock, json.dumps({"id": 1, "method": "Browser.close"}))
             sock.close()
             proc.wait(timeout=5)
+            _stop_core(entry)
             return True
     except Exception:
         pass
@@ -235,6 +717,7 @@ def stop_profile(profile_id):
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+    _stop_core(entry)
     return True
 
 
@@ -349,9 +832,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/profiles":
             with _lock:
                 store = load_store()
-            profiles = [dict(p, running=is_running(p["id"])) for p in store["profiles"]]
+            profiles = [public_profile(p, running=is_running(p["id"]))
+                        for p in store["profiles"]]
+            core_type, core_path = detect_core(store)
             self._send_json({"profiles": profiles,
                              "browser_path": store.get("browser_path", ""),
+                             "core_path": store.get("core_path", ""),
+                             "core": {"found": bool(core_path), "type": core_type,
+                                      "path": core_path},
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
         elif path == "/api/health":
             self._send_json({"ok": True, "app": APP_NAME, "version": VERSION})
@@ -371,11 +859,42 @@ class Handler(BaseHTTPRequestHandler):
                     store["profiles"].append(p)
                     save_store(store)
                 (PROFILES_ROOT / p["id"]).mkdir(parents=True, exist_ok=True)
-                self._send_json({"ok": True, "profile": p})
+                self._send_json({"ok": True, "profile": public_profile(p)})
+            elif path == "/api/profiles/import":
+                # 批量导入节点链接:一行一个,备注名当环境名
+                lines = str(body.get("links", "")).splitlines()
+                created, errors = [], []
+                with _lock:
+                    store = load_store()
+                    for i, line in enumerate(lines, 1):
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        try:
+                            node = parse_node_link(line)
+                            p = sanitize_profile({
+                                "name": node["name"] or f"{node['protocol']} 节点",
+                                "start_url": str(body.get("start_url", "")).strip(),
+                                "proxy_mode": "node", "node_link": line})
+                        except ValueError as e:
+                            errors.append({"line": i, "error": str(e)})
+                            continue
+                        store["profiles"].append(p)
+                        created.append(p)
+                    if created:
+                        save_store(store)
+                for p in created:
+                    (PROFILES_ROOT / p["id"]).mkdir(parents=True, exist_ok=True)
+                self._send_json({"ok": True, "created": len(created),
+                                 "profiles": [public_profile(p) for p in created],
+                                 "errors": errors})
             elif path == "/api/settings":
                 with _lock:
                     store = load_store()
-                    store["browser_path"] = str(body.get("browser_path", "")).strip()
+                    if "browser_path" in body:
+                        store["browser_path"] = str(body.get("browser_path", "")).strip()
+                    if "core_path" in body:
+                        store["core_path"] = str(body.get("core_path", "")).strip()
                     save_store(store)
                 self._send_json({"ok": True})
             else:
@@ -393,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True})
                 else:
                     self._send_json({"ok": True, "stopped": stop_profile(pid)})
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             self._send_json({"error": str(e)}, 400)
 
     def do_PUT(self):
@@ -403,13 +922,17 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             return self._send_json({"error": "not found"}, 404)
         body = self._read_json()
-        with _lock:
-            store = load_store()
-            for i, p in enumerate(store["profiles"]):
-                if p["id"] == m.group(1):
-                    store["profiles"][i] = sanitize_profile(body, existing=p)
-                    save_store(store)
-                    return self._send_json({"ok": True, "profile": store["profiles"][i]})
+        try:
+            with _lock:
+                store = load_store()
+                for i, p in enumerate(store["profiles"]):
+                    if p["id"] == m.group(1):
+                        store["profiles"][i] = sanitize_profile(body, existing=p)
+                        save_store(store)
+                        return self._send_json(
+                            {"ok": True, "profile": public_profile(store["profiles"][i])})
+        except ValueError as e:
+            return self._send_json({"error": str(e)}, 400)
         self._send_json({"error": "环境不存在"}, 404)
 
     def do_DELETE(self):
@@ -465,8 +988,13 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 dialog{border:0;border-radius:20px;padding:0;width:min(520px,92vw);box-shadow:0 24px 60px rgba(20,20,43,.3)}
 dialog::backdrop{background:rgba(20,20,43,.45)}
 .form{padding:28px}.form h2{font-size:20px;margin-bottom:6px}.form label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
-.form input{width:100%;padding:11px 14px;border:1.5px solid var(--line);border-radius:12px;font:inherit}
-.form input:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
+.form input,.form textarea{width:100%;padding:11px 14px;border:1.5px solid var(--line);border-radius:12px;font:inherit}
+.form textarea{resize:vertical;min-height:76px;word-break:break-all}
+.form input:focus,.form textarea:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
+.modes{display:flex;gap:8px;margin-top:6px}
+.modes label{flex:1;margin:0;padding:10px;border:1.5px solid var(--line);border-radius:12px;text-align:center;cursor:pointer;font-size:14px;color:var(--ink)}
+.modes input{width:auto;margin-right:6px}
+.modes label:has(input:checked){border-color:var(--blue);background:#eef2ff;color:var(--deep);font-weight:600}
 .form .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .form .foot{display:flex;gap:10px;margin-top:24px}.form .foot .btn{flex:1}
 #toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--ink);color:#fff;padding:12px 22px;border-radius:999px;transition:.25s;z-index:9;font-size:14px}
@@ -477,19 +1005,29 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 不存密码 · 不联网上报</p></div></header>
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
-<button class="btn-ghost" onclick="openSettings()">浏览器设置</button>
+<button class="btn-ghost" onclick="openSettings()">设置</button>
+<button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
 <button class="btn" onclick="openForm()">＋ 新建环境</button></div>
 <div class="grid" id="grid"></div>
 <div class="empty" id="empty" style="display:none">还没有环境,点「新建环境」创建第一个吧</div>
 </main>
-<footer>IP 隔离靠自备代理(每环境填各自的代理) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置与登录态都在本机 data/ 目录</footer>
+<footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报</footer>
 
 <dialog id="dlg"><form class="form" method="dialog" onsubmit="return saveProfile(event)">
 <h2 id="formTitle">新建环境</h2><p class="hint">名称必填,其余按需填</p>
 <input type="hidden" id="f_id">
 <label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01">
 <label>起始网址</label><input id="f_start_url" placeholder="如:hark.com">
-<label>代理(HTTP / SOCKS5,可空)</label><input id="f_proxy" placeholder="如:socks5://127.0.0.1:1080 或 http://127.0.0.1:7890">
+<label>出口方式</label>
+<div class="modes">
+<label><input type="radio" name="proxy_mode" value="none" onchange="toggleMode()">直连</label>
+<label><input type="radio" name="proxy_mode" value="manual" onchange="toggleMode()">手填代理</label>
+<label><input type="radio" name="proxy_mode" value="node" onchange="toggleMode()">节点链接</label>
+</div>
+<div id="box_proxy"><label>代理(HTTP / SOCKS5)</label><input id="f_proxy" placeholder="如:socks5://127.0.0.1:1080 或 http://127.0.0.1:7890"></div>
+<div id="box_node"><label>节点分享链接(vless / trojan / ss / hysteria2)</label>
+<textarea id="f_node_link" placeholder="粘贴 vless://… 之类的分享链接,启动时自动起本地核心转换"></textarea>
+<p class="hint" id="nodeHint"></p></div>
 <div class="row"><div><label>语言</label><input id="f_lang" placeholder="如:en-US / zh-CN"></div>
 <div><label>时区</label><input id="f_timezone" placeholder="如:America/New_York"></div></div>
 <label>User-Agent(可空,空=默认)</label><input id="f_user_agent" placeholder="留空用浏览器默认 UA">
@@ -498,10 +1036,24 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn">保存</button></div></form></dialog>
 
 <dialog id="dlgSettings"><form class="form" method="dialog" onsubmit="return saveSettings(event)">
-<h2>浏览器设置</h2><p class="hint" id="detectedInfo"></p>
+<h2>设置</h2><p class="hint" id="detectedInfo"></p>
 <label>浏览器路径(留空=自动探测)</label><input id="s_browser_path" placeholder="如:C:\Program Files\Google\Chrome\Application\chrome.exe">
+<label>节点核心路径(留空=自动探测 bin/ 文件夹与系统 PATH)</label>
+<input id="s_core_path" placeholder="如:C:\tools\sing-box.exe">
+<p class="hint" id="coreInfo"></p>
+<p class="hint">节点链接需要 sing-box 或 xray 核心转换(本工具不打包核心)。
+下载:<a href="https://github.com/SagerNet/sing-box/releases" target="_blank" rel="noreferrer">sing-box</a>(支持全部协议,含 hysteria2)/
+<a href="https://github.com/XTLS/Xray-core/releases" target="_blank" rel="noreferrer">xray</a>(不支持 hysteria2),
+把可执行文件放进本工具目录的 bin/ 文件夹即可,或在上面填路径。</p>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgSettings.close()">取消</button>
 <button class="btn">保存</button></div></form></dialog>
+
+<dialog id="dlgImport"><form class="form" method="dialog" onsubmit="return importLinks(event)">
+<h2>批量导入节点</h2><p class="hint">一行一个分享链接(vless / trojan / ss / hysteria2),链接备注名当环境名</p>
+<label>节点链接(可多行)</label><textarea id="i_links" style="min-height:140px" placeholder="vless://…#美国节点&#10;trojan://…#日本节点"></textarea>
+<label>起始网址(可选,全部环境共用)</label><input id="i_start_url" placeholder="如:hark.com">
+<div class="foot"><button type="button" class="btn-ghost" onclick="dlgImport.close()">取消</button>
+<button class="btn">导入</button></div></form></dialog>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[];
@@ -515,13 +1067,17 @@ async function load(){
     :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在浏览器设置里手填路径');
   $('detectedInfo').textContent=d.detected.length?('自动探测到:'+d.detected.map(x=>x.name).join('、')):'没探测到浏览器,请手填路径';
   $('s_browser_path').value=d.browser_path||'';
+  $('s_core_path').value=d.core_path||'';
+  $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
+    :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
   $('empty').style.display=profiles.length?'none':'block';
   $('grid').innerHTML=profiles.map(p=>`<article class="card">
     <h3><span class="avatar"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
     ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
     <div class="meta">
       ${p.start_url?`<span class="tag">${esc(p.start_url)}</span>`:''}
-      ${p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>'}
+      ${p.has_node?`<span class="tag">节点 ${esc(p.node_protocol)}${p.node_name?' · '+esc(p.node_name):''}</span>`
+        :(p.proxy?`<span class="tag">代理 ${esc(p.proxy.replace(/\/\/[^/@]+@/, '//***@'))}</span>`:'<span class="tag">直连</span>')}
       ${p.lang?`<span class="tag">${esc(p.lang)}</span>`:''}${p.timezone?`<span class="tag">${esc(p.timezone)}</span>`:''}
       ${p.note?`<div>${esc(p.note)}</div>`:''}
     </div>
@@ -534,14 +1090,24 @@ async function load(){
 }
 async function act(id,action){try{await api(`/api/profiles/${id}/${action}`,{method:'POST'});
   toast(action==='launch'?'已启动':'已关闭');setTimeout(load,600)}catch(e){toast(e.message)}}
+function toggleMode(){const m=document.querySelector('input[name=proxy_mode]:checked').value;
+  $('box_proxy').style.display=m==='manual'?'block':'none';
+  $('box_node').style.display=m==='node'?'block':'none'}
 function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   $('formTitle').textContent=id?'编辑环境':'新建环境';
   for(const k of['id','name','start_url','proxy','lang','timezone','user_agent','note'])
     $('f_'+k).value=p[k]||'';
-  dlg.showModal()}
+  $('f_node_link').value='';  // 链接含密钥不回填,留空=不改
+  $('nodeHint').textContent=p.has_node
+    ?`已保存节点:${p.node_protocol}${p.node_name?' · '+p.node_name:''}(留空不改,粘贴新链接则替换)`:'';
+  const mode=p.has_node?'node':(p.proxy?'manual':'none');
+  document.querySelector(`input[name=proxy_mode][value=${mode}]`).checked=true;
+  toggleMode();dlg.showModal()}
 async function saveProfile(e){e.preventDefault();
   const body={};for(const k of['name','start_url','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
+  body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
+  body.node_link=$('f_node_link').value.trim();
   try{const id=$('f_id').value;
     await api(id?'/api/profiles/'+id:'/api/profiles',
       {method:id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -553,8 +1119,16 @@ async function del(id){const p=profiles.find(x=>x.id===id);
 function openSettings(){dlgSettings.showModal()}
 async function saveSettings(e){e.preventDefault();
   await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({browser_path:$('s_browser_path').value.trim()})});
+    body:JSON.stringify({browser_path:$('s_browser_path').value.trim(),
+                         core_path:$('s_core_path').value.trim()})});
   dlgSettings.close();toast('已保存');load();return false}
+async function importLinks(e){e.preventDefault();
+  try{const d=await api('/api/profiles/import',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({links:$('i_links').value,start_url:$('i_start_url').value.trim()})});
+    dlgImport.close();$('i_links').value='';
+    toast(`导入 ${d.created} 个环境`+(d.errors.length?`,${d.errors.length} 行失败(第 ${d.errors.map(x=>x.line).join('、')} 行)`:''));
+    load()}catch(err){toast(err.message)}return false}
 load();setInterval(load,5000);
 </script></body></html>
 """
@@ -572,7 +1146,10 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n已退出(已打开的环境窗口不受影响)")
+        # 收掉所有环境与节点核心,别留孤儿进程
+        for pid in list(_running):
+            stop_profile(pid)
+        print("\n已退出(环境窗口与节点核心已一并关闭)")
 
 
 if __name__ == "__main__":

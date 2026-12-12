@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""自检:用临时数据目录 + 假浏览器脚本验证接口与启动命令拼接。
-运行:python3 test_selfcheck.py"""
+"""自检:用临时数据目录 + 假浏览器/假核心脚本验证接口、启动命令拼接、
+节点链接解析与核心联动启停。运行:python3 test_selfcheck.py"""
+import base64
 import json
 import os
 import stat
@@ -25,7 +26,58 @@ def call(method, path, body=None):
         return json.loads(r.read())
 
 
+FAKE_UUID = "11111111-2222-3333-4444-555555555555"
+FAKE_VLESS = (f"vless://{FAKE_UUID}@example.com:443?security=reality"
+              "&sni=www.microsoft.com&fp=chrome&pbk=FAKEPBK&sid=ab12"
+              "&flow=xtls-rprx-vision&type=tcp#美国节点")
+
+
+def unit_tests():
+    sys.path.insert(0, str(HERE))
+    os.environ.setdefault("XPB_DATA_DIR", tempfile.mkdtemp(prefix="xpb-unit-"))
+    import app
+    cases = [
+        FAKE_VLESS,
+        f"vless://{FAKE_UUID}@cdn.example.com:443?security=tls&type=ws&host=cdn.example.com&path=%2Fws#WS",
+        "trojan://fakepass@example.com:8443?sni=example.com&type=grpc&serviceName=gun#日本",
+        "ss://" + base64.urlsafe_b64encode(b"aes-256-gcm:fakepass").decode().rstrip("=")
+        + "@example.com:8388#新加坡",
+        "ss://2022-blake3-aes-128-gcm:" + base64.b64encode(b"0123456789abcdef").decode()
+        + "@example.com:8389#SS2022",
+        "ss://" + base64.urlsafe_b64encode(b"aes-128-gcm:fakepass@example.com:8388").decode() + "#旧式",
+        "hysteria2://fakepass@example.com:443?sni=example.com&obfs=salamander&obfs-password=fake&insecure=1#Hy2",
+    ]
+    for link in cases:
+        node = app.parse_node_link(link)
+        assert node["server"] == "example.com" or node["server"].endswith("example.com")
+        cfg = app.build_singbox_config(node, 10801)
+        assert cfg["inbounds"][0]["listen"] == "127.0.0.1"
+        assert cfg["inbounds"][0]["listen_port"] == 10801
+        if node["protocol"] == "hysteria2":
+            assert cfg["outbounds"][0]["obfs"]["type"] == "salamander"
+            try:
+                app.build_xray_config(node, 10802)
+                raise AssertionError("xray 不该支持 hy2")
+            except ValueError:
+                pass
+        else:
+            xcfg = app.build_xray_config(node, 10802)
+            assert xcfg["inbounds"][0]["listen"] == "127.0.0.1"
+    reality = app.build_singbox_config(app.parse_node_link(FAKE_VLESS), 10801)
+    assert reality["outbounds"][0]["tls"]["reality"]["public_key"] == "FAKEPBK"
+    assert reality["outbounds"][0]["flow"] == "xtls-rprx-vision"
+    for bad in ["http://example.com", "vless://@example.com:443",
+                "trojan://pass@example.com", "ss://@@"]:
+        try:
+            app.parse_node_link(bad)
+            raise AssertionError(f"坏链接没报错:{bad}")
+        except ValueError:
+            pass
+    print("节点解析/配置生成单元测试通过 ✔")
+
+
 def main():
+    unit_tests()
     tmp = Path(tempfile.mkdtemp(prefix="xpb-test-"))
     # 假浏览器:把收到的参数写进文件,然后睡一会儿模拟运行
     fake = tmp / "fake-browser.sh"
@@ -75,6 +127,62 @@ def main():
         call("DELETE", f"/api/profiles/{p['id']}?wipe=1")
         assert call("GET", "/api/profiles")["profiles"] == []
         assert not (tmp / "data" / "profiles" / p["id"]).exists()
+
+        # ---- 节点链接:假核心(读配置端口并监听)联动启停
+        fake_core = tmp / "sing-box"
+        fake_core.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,socket,sys,time\n"
+            "cfg=json.load(open(sys.argv[sys.argv.index('-c')+1]))\n"
+            "port=cfg['inbounds'][0]['listen_port']\n"
+            "s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+            "s.bind(('127.0.0.1',port));s.listen(1)\n"
+            "open(sys.argv[sys.argv.index('-c')+1]+'.port','w').write(str(port))\n"
+            "time.sleep(60)\n")
+        fake_core.chmod(fake_core.stat().st_mode | stat.S_IEXEC)
+        call("POST", "/api/settings", {"core_path": str(fake_core)})
+        assert call("GET", "/api/profiles")["core"]["type"] == "sing-box"
+
+        np = call("POST", "/api/profiles", {
+            "name": "节点环境", "start_url": "example.com",
+            "proxy_mode": "node", "node_link": FAKE_VLESS})["profile"]
+        assert np["has_node"] and np["node_protocol"] == "vless" and np["node_name"] == "美国节点"
+        assert "node_link" not in np, "接口不该回显节点链接"
+        listing = call("GET", "/api/profiles")
+        assert FAKE_UUID not in json.dumps(listing), "列表里漏了节点 UUID"
+        # 改名不该丢节点
+        call("PUT", f"/api/profiles/{np['id']}", {"name": "节点环境2"})
+        assert call("GET", "/api/profiles")["profiles"][0]["has_node"]
+
+        call("POST", f"/api/profiles/{np['id']}/launch", {})
+        time.sleep(0.8)
+        core_cfg = tmp / "data" / "cores" / f"{np['id']}.json"
+        assert core_cfg.exists(), "核心配置没生成"
+        assert oct(core_cfg.stat().st_mode)[-3:] == "600", "核心配置权限没收紧"
+        core_port = (tmp / "data" / "cores" / f"{np['id']}.json.port").read_text()
+        args = (tmp / "args.txt").read_text()
+        assert f"--proxy-server=socks5://127.0.0.1:{core_port}" in args, f"浏览器没走本地核心:{args}"
+        assert FAKE_UUID not in args, "浏览器参数里漏了 UUID"
+        assert call("GET", "/api/profiles")["profiles"][0]["running"] is True
+
+        call("POST", f"/api/profiles/{np['id']}/stop", {})
+        time.sleep(0.5)
+        assert call("GET", "/api/profiles")["profiles"][0]["running"] is False
+        assert not core_cfg.exists(), "停环境后核心配置(含密钥)该删掉"
+        import socket as _sock
+        probe = _sock.socket()
+        assert probe.connect_ex(("127.0.0.1", int(core_port))) != 0, "核心进程没停"
+        probe.close()
+        call("DELETE", f"/api/profiles/{np['id']}?wipe=1")
+
+        # ---- 批量导入:2 条好 + 1 条坏
+        imp = call("POST", "/api/profiles/import", {"links":
+            FAKE_VLESS + "\ntrojan://fakepass@example.com:8443#日本节点\n不是链接"})
+        assert imp["created"] == 2 and len(imp["errors"]) == 1, imp
+        names = [x["name"] for x in call("GET", "/api/profiles")["profiles"]]
+        assert names == ["美国节点", "日本节点"], names
+        for x in call("GET", "/api/profiles")["profiles"]:
+            call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # 安全:无令牌 / 坏 Origin / 坏 Host 都必须 403(防任意网页跨站调用)
         import urllib.error
         def raw(headers):
