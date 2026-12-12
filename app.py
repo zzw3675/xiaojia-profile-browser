@@ -43,7 +43,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -56,8 +56,49 @@ CORES_DIR = DATA_DIR / "cores"  # 节点核心的临时配置(含密钥,600,停�
 API_TOKEN = os.environ.get("XPB_TOKEN") or secrets.token_urlsafe(32)
 
 _lock = threading.Lock()
-# profile_id -> {"proc", "debug_port", "core_proc", "core_port", "core_config", "core_log"}
+# profile_id -> {"proc", "debug_port", "core_proc", "core_port", "core_config",
+#                "core_log", "stop_event"}
 _running = {}
+
+# 环境颜色标记:每环境一种颜色,管理卡片色条 + 窗口标题彩色圆点 +
+# 页面顶部色条三处同色,方便区分多个窗口。圆点用经典 emoji,Win10/11 都能显示。
+COLOR_PALETTE = [
+    ("#2563eb", "🔵"), ("#16a34a", "🟢"), ("#ea580c", "🟠"),
+    ("#9333ea", "🟣"), ("#dc2626", "🔴"), ("#eab308", "🟡"),
+    ("#92400e", "🟤"), ("#111827", "⚫"), ("#64748b", "⚪"),
+]
+_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def valid_color(value):
+    value = str(value or "").strip().lower()
+    return value if _COLOR_RE.match(value) else ""
+
+
+def color_for(profile):
+    """环境的有效颜色:存了合法颜色用存的;老环境没存过按 id 稳定分配,
+    保证卡片与窗口标记同色、每次启动一致。"""
+    color = valid_color(profile.get("color"))
+    if color:
+        return color
+    seed = sum((profile.get("id") or profile.get("name") or "").encode())
+    return COLOR_PALETTE[seed % len(COLOR_PALETTE)][0]
+
+
+def color_dot(color):
+    for hex_color, dot in COLOR_PALETTE:
+        if hex_color == color:
+            return dot
+    return "🔵"
+
+
+def assign_color(store, profile):
+    """新建环境自动分配颜色:优先选现有环境里用得最少的,尽量不撞色。"""
+    if valid_color(profile.get("color")):
+        return
+    used = [color_for(p) for p in store["profiles"]]
+    profile["color"] = min(
+        (c for c, _ in COLOR_PALETTE), key=lambda c: used.count(c))
 
 
 # ---------------------------------------------------------------- 数据层
@@ -101,6 +142,8 @@ def sanitize_profile(raw, existing=None):
     p["timezone"] = str(raw.get("timezone", p.get("timezone", ""))).strip()
     p["user_agent"] = str(raw.get("user_agent", p.get("user_agent", ""))).strip()
     p["note"] = str(raw.get("note", p.get("note", ""))).strip()[:200]
+    if "color" in raw:
+        p["color"] = valid_color(raw.get("color"))
 
     mode = str(raw.get("proxy_mode", "")).strip().lower()
     new_link = str(raw.get("node_link", "")).strip() if "node_link" in raw else None
@@ -149,6 +192,7 @@ def public_profile(p, running=False):
     out["has_node"] = bool(p.get("node_link"))
     out.setdefault("node_name", "")
     out.setdefault("node_protocol", "")
+    out["color"] = color_for(p)
     out["running"] = running
     return out
 
@@ -835,8 +879,10 @@ def is_running(profile_id):
         return False
     if entry["proc"].poll() is None:
         return True
-    # 浏览器自己关了:顺手收掉节点核心,别留孤儿进程
+    # 浏览器自己关了:顺手收掉节点核心与标题监听,别留孤儿进程/线程
     _running.pop(profile_id, None)
+    if entry.get("stop_event"):
+        entry["stop_event"].set()
     _stop_core(entry)
     return False
 
@@ -869,8 +915,15 @@ def launch_profile(store, profile):
     except OSError as e:
         _stop_core(entry)
         raise RuntimeError(f"浏览器启动失败:{e}")
-    entry.update(proc=proc, debug_port=debug_port)
+    stop_event = threading.Event()
+    entry.update(proc=proc, debug_port=debug_port, stop_event=stop_event)
     _running[profile["id"]] = entry
+    # 标题前缀 + 颜色色条:常驻监听新标签页自动注入
+    threading.Thread(
+        target=watch_title_marker,
+        args=(profile, debug_port, stop_event,
+              lambda: proc.poll() is None),
+        daemon=True).start()
     if profile.get("timezone"):
         threading.Thread(target=apply_timezone, args=(profile, debug_port), daemon=True).start()
     return cmd
@@ -880,6 +933,8 @@ def stop_profile(profile_id):
     entry = _running.pop(profile_id, None)
     if not entry:
         return False
+    if entry.get("stop_event"):
+        entry["stop_event"].set()
     proc, debug_port = entry["proc"], entry["debug_port"]
     if proc.poll() is not None:
         _stop_core(entry)
@@ -931,6 +986,152 @@ def _ws_send_text(sock, text):
     header += mask
     masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
     sock.sendall(bytes(header) + masked)
+
+
+def _cdp_connect(ws_url):
+    """连 CDP WebSocket,返回已完成握手的 socket;失败抛异常。"""
+    m = re.match(r"ws://([^:/]+):(\d+)(/.*)", ws_url or "")
+    if not m:
+        raise ValueError("CDP 地址不对")
+    host, wport, path = m.group(1), int(m.group(2)), m.group(3)
+    sock = socket.create_connection((host, wport), timeout=3)
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{wport}\r\n"
+                  f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                  f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+    resp = b""
+    while b"\r\n\r\n" not in resp:
+        chunk = sock.recv(4096)
+        if not chunk:
+            sock.close()
+            raise ConnectionError("CDP 握手被断开")
+        resp += chunk
+    if b"101" not in resp.split(b"\r\n")[0]:
+        sock.close()
+        raise ConnectionError("CDP 握手失败")
+    return sock
+
+
+def _ws_recv_frame(sock):
+    """读一帧,返回 (opcode, payload);连接关闭抛 ConnectionError。"""
+    def read_exact(n):
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("CDP 连接关闭")
+            data += chunk
+        return data
+    head = read_exact(2)
+    opcode = head[0] & 0x0F
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", read_exact(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", read_exact(8))[0]
+    if head[1] & 0x80:  # 服务端帧一般不掩码,兼容一下
+        mask = read_exact(4)
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(read_exact(length)))
+    else:
+        payload = read_exact(length)
+    return opcode, payload
+
+
+def title_marker_script(profile):
+    """生成注入脚本:标题加「彩色圆点 [环境名]」前缀 + 页面顶部同色色条。
+    纯本地改显示,不联网、不读页面数据;前缀只加一次,SPA 改标题时
+    MutationObserver 补回,自设标题触发的回调因已带前缀直接跳过,不循环。"""
+    color = color_for(profile)
+    prefix = f"{color_dot(color)} [{profile.get('name', '未命名环境')}] "
+    return (
+        "(()=>{if(window.top!==window.self)return;"
+        f"const P={json.dumps(prefix, ensure_ascii=False)},C={json.dumps(color)};"
+        "if(window.__xpbMarker===P)return;window.__xpbMarker=P;"
+        "const fixTitle=()=>{const t=document.title||'';"
+        "if(!t.startsWith(P))document.title=P+t};"
+        "const fixBar=()=>{if(!document.body||document.getElementById('__xpb_bar'))return;"
+        "const b=document.createElement('div');b.id='__xpb_bar';"
+        "b.style.cssText='position:fixed;top:0;left:0;right:0;height:4px;z-index:2147483647;'"
+        "+'pointer-events:none;background:'+C;"
+        "document.body.appendChild(b)};"
+        "const fix=()=>{fixTitle();fixBar()};"
+        "fix();document.addEventListener('DOMContentLoaded',fix);"
+        "new MutationObserver(fix).observe(document.documentElement,"
+        "{childList:true,subtree:true,characterData:true});"
+        "setInterval(fix,2000);})()"
+    )
+
+
+def _mark_target(ws_url, script, stop_event, done):
+    """给一个标签页注册注入脚本并保持连接(连接断开注册可能失效,所以
+    环境运行期间一直挂着;标签页关了连接自然断)。"""
+    try:
+        sock = _cdp_connect(ws_url)
+    except Exception:
+        done()
+        return
+    try:
+        sock.settimeout(2)
+        _ws_send_text(sock, json.dumps({"id": 1, "method": "Page.enable"}))
+        _ws_send_text(sock, json.dumps({
+            "id": 2, "method": "Page.addScriptToEvaluateOnNewDocument",
+            "params": {"source": script}}))
+        _ws_send_text(sock, json.dumps({
+            "id": 3, "method": "Runtime.evaluate",
+            "params": {"expression": script}}))
+        while not stop_event.is_set():
+            try:
+                opcode, _ = _ws_recv_frame(sock)
+            except socket.timeout:
+                continue
+            if opcode == 0x8:  # close
+                break
+    except Exception:
+        pass
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        done()
+
+
+def watch_title_marker(profile, debug_port, stop_event, is_alive,
+                       poll_interval=1.0):
+    """常驻监听:轮询标签页列表,新标签页(新开/导航产生的新 target)
+    自动注入标题前缀与色条。chrome:// 等内部页注入会被浏览器拒绝,
+    静默跳过(新标签页标题保持原样)。"""
+    script = title_marker_script(profile)
+    active = set()
+    lock = threading.Lock()
+
+    def make_done(target_id):
+        def done():
+            with lock:
+                active.discard(target_id)
+        return done
+
+    while not stop_event.is_set() and is_alive():
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{debug_port}/json/list", timeout=2) as r:
+                targets = json.loads(r.read())
+        except Exception:
+            stop_event.wait(poll_interval)
+            continue
+        for t in targets:
+            if t.get("type") != "page" or not t.get("webSocketDebuggerUrl"):
+                continue
+            with lock:
+                if t["id"] in active:
+                    continue
+                active.add(t["id"])
+            threading.Thread(
+                target=_mark_target,
+                args=(t["webSocketDebuggerUrl"], script, stop_event,
+                      make_done(t["id"])),
+                daemon=True).start()
+        stop_event.wait(poll_interval)
 
 
 def apply_timezone(profile, port):
@@ -1053,6 +1254,7 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     store = load_store()
                     p = sanitize_profile(body)
+                    assign_color(store, p)
                     store["profiles"].append(p)
                     save_store(store)
                 (PROFILES_ROOT / p["id"]).mkdir(parents=True, exist_ok=True)
@@ -1076,6 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
                         except ValueError as e:
                             errors.append({"line": i, "error": str(e)})
                             continue
+                        assign_color(store, p)
                         store["profiles"].append(p)
                         created.append(p)
                     if created:
@@ -1190,8 +1393,13 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .btn-ghost:hover{border-color:var(--blue);color:var(--blue)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px;margin-top:20px}
 .card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:22px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative;overflow:hidden}
-.card::before{content:"";position:absolute;top:0;left:0;right:0;height:4px;background:linear-gradient(90deg,var(--blue),var(--purple));opacity:0;transition:.18s}
-.card:hover{transform:translateY(-3px);box-shadow:0 14px 30px rgba(37,99,235,.15)}.card:hover::before{opacity:1}
+.card::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:var(--c,var(--blue))}
+.card:hover{transform:translateY(-3px);box-shadow:0 14px 30px rgba(37,99,235,.15)}
+.swatches{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}
+.swatches label{margin:0;cursor:pointer}
+.swatches input{position:absolute;opacity:0;width:0}
+.swatches .sw{display:block;width:30px;height:30px;border-radius:50%;border:3px solid transparent;transition:.15s}
+.swatches label:has(input:checked) .sw{border-color:#fff;box-shadow:0 0 0 2.5px var(--ink);transform:scale(1.12)}
 .card h3{font-size:18px;display:flex;align-items:center;gap:10px}
 .avatar{width:40px;height:40px;border-radius:12px;background:linear-gradient(120deg,#dbeafe,#ede9fe);display:grid;place-items:center;color:var(--blue);flex:none}
 .meta{color:var(--muted);font-size:13px;margin-top:12px;line-height:1.9;word-break:break-all}
@@ -1232,6 +1440,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <h2 id="formTitle">新建环境</h2><p class="hint">名称必填,其余按需填</p>
 <input type="hidden" id="f_id">
 <label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01">
+<label>标记颜色(卡片色条 + 窗口标题圆点 + 页面顶部色条同色)</label>
+<div class="swatches" id="f_colors"></div>
 <label>起始网址</label><input id="f_start_url" placeholder="如:hark.com">
 <label>出口方式</label>
 <div class="modes">
@@ -1281,6 +1491,8 @@ function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');set
 const TOKEN='__XPB_TOKEN__';
 async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};const r=await fetch(path,opt);const d=await r.json();if(!r.ok)throw new Error(d.error||'出错了');return d}
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const PALETTE=['#2563eb','#16a34a','#ea580c','#9333ea','#dc2626','#eab308','#92400e','#111827','#64748b'];
+$('f_colors').innerHTML=PALETTE.map(c=>`<label><input type="radio" name="f_color" value="${c}"><span class="sw" style="background:${c}"></span></label>`).join('');
 async function load(){
   const d=await api('/api/profiles');profiles=d.profiles;
   $('browserInfo').textContent=d.browser_path?('浏览器:'+(d.browser_label?d.browser_label+' · ':'')+d.browser_path)
@@ -1292,8 +1504,8 @@ async function load(){
   $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
     :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
   $('empty').style.display=profiles.length?'none':'block';
-  $('grid').innerHTML=profiles.map(p=>`<article class="card">
-    <h3><span class="avatar"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
+  $('grid').innerHTML=profiles.map(p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
+    <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
     ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
     <div class="meta">
       ${p.start_url?`<span class="tag">${esc(p.start_url)}</span>`:''}
@@ -1321,12 +1533,15 @@ function openForm(id){const p=profiles.find(x=>x.id===id)||{};
   $('f_node_link').value='';  // 链接含密钥不回填,留空=不改
   $('nodeHint').textContent=p.has_node
     ?`已保存节点:${p.node_protocol}${p.node_name?' · '+p.node_name:''}(留空不改,粘贴新链接则替换)`:'';
+  const color=PALETTE.includes(p.color)?p.color:PALETTE[profiles.length%PALETTE.length];
+  document.querySelector(`input[name=f_color][value="${color}"]`).checked=true;
   const mode=p.has_node?'node':(p.proxy?'manual':'none');
   document.querySelector(`input[name=proxy_mode][value=${mode}]`).checked=true;
   toggleMode();dlg.showModal()}
 async function saveProfile(e){e.preventDefault();
   const body={};for(const k of['name','start_url','proxy','lang','timezone','user_agent','note'])
     body[k]=$('f_'+k).value.trim();
+  body.color=document.querySelector('input[name=f_color]:checked').value;
   body.proxy_mode=document.querySelector('input[name=proxy_mode]:checked').value;
   body.node_link=$('f_node_link').value.trim();
   try{const id=$('f_id').value;

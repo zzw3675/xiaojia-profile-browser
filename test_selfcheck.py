@@ -79,6 +79,109 @@ def unit_tests():
     assert app.browser_label("/usr/bin/chromium") == "Chromium"
     assert app.browser_label("") == ""
     assert app.resolve_shortcut(r"C:\x\chrome.exe") == r"C:\x\chrome.exe"
+    # 颜色标记:校验/自动分配不撞色/老环境稳定分配
+    assert app.valid_color("#2563EB") == "#2563eb"
+    assert app.valid_color("red") == "" and app.valid_color("#12345") == ""
+    store = {"profiles": []}
+    colors = []
+    for i in range(9):
+        p = app.sanitize_profile({"name": f"环境{i}"})
+        app.assign_color(store, p)
+        store["profiles"].append(p)
+        colors.append(p["color"])
+    assert len(set(colors)) == 9, f"自动分配撞色:{colors}"
+    old = {"id": "abc123", "name": "老环境"}
+    assert app.color_for(old) == app.color_for(old)  # 稳定
+    assert app.public_profile(old)["color"] == app.color_for(old)
+    # 标题注入脚本:前缀/色条/防重复/不外发
+    script = app.title_marker_script({"name": "Hark-1", "color": "#16a34a"})
+    assert "🟢 [Hark-1] " in script and "#16a34a" in script
+    assert "__xpb_bar" in script and "startsWith(P)" in script
+    assert "fetch(" not in script and "http" not in script
+    # 假 CDP 服务器:验证监听线程给新标签页注册注入脚本
+    import hashlib as _hl
+    import socket as _sk
+    import threading as _th
+    received = []
+    srv = _sk.socket()
+    srv.setsockopt(_sk.SOL_SOCKET, _sk.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    cdp_port = srv.getsockname()[1]
+
+    def fake_cdp():
+        srv.settimeout(10)
+        try:
+            while len(received) < 3:
+                conn, _ = srv.accept()
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                if b"/json/list" in data.split(b"\r\n")[0]:
+                    body = json.dumps([{"id": "t1", "type": "page",
+                                        "webSocketDebuggerUrl":
+                                        f"ws://127.0.0.1:{cdp_port}/devtools/page/t1"}]).encode()
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                 b"Content-Length: " + str(len(body)).encode()
+                                 + b"\r\n\r\n" + body)
+                    conn.close()
+                    continue
+                key = [l.split(":", 1)[1].strip() for l in
+                       data.decode("utf-8", "replace").split("\r\n")
+                       if l.lower().startswith("sec-websocket-key")][0]
+                accept = base64.b64encode(_hl.sha1(
+                    (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                              "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                              + accept + "\r\n\r\n").encode())
+                buf = b""
+                conn.settimeout(5)
+                while len(received) < 3:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while len(buf) >= 2:
+                        length = buf[1] & 0x7F
+                        offset = 2
+                        if length == 126:
+                            if len(buf) < 4:
+                                break
+                            length = int.from_bytes(buf[2:4], "big")
+                            offset = 4
+                        if len(buf) < offset + 4 + length:
+                            break
+                        mask = buf[offset:offset + 4]
+                        payload = bytes(b ^ mask[i % 4] for i, b in
+                                        enumerate(buf[offset + 4:offset + 4 + length]))
+                        buf = buf[offset + 4 + length:]
+                        received.append(json.loads(payload))
+                conn.close()
+        except Exception:
+            pass
+        finally:
+            srv.close()
+
+    _th.Thread(target=fake_cdp, daemon=True).start()
+    stop = _th.Event()
+    watcher = _th.Thread(
+        target=app.watch_title_marker,
+        args=({"name": "Hark-1", "color": "#16a34a"}, cdp_port, stop,
+              lambda: True),
+        kwargs={"poll_interval": 0.2}, daemon=True)
+    watcher.start()
+    for _ in range(50):
+        if len(received) >= 3:
+            break
+        time.sleep(0.2)
+    stop.set()
+    methods = [m["method"] for m in received]
+    assert methods == ["Page.enable", "Page.addScriptToEvaluateOnNewDocument",
+                       "Runtime.evaluate"], methods
+    assert "🟢 [Hark-1] " in received[1]["params"]["source"]
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -110,6 +213,7 @@ def main():
             "proxy": "socks5://127.0.0.1:1080", "lang": "en-US",
             "timezone": "America/New_York", "user_agent": "TestUA/1.0"})["profile"]
         assert (tmp / "data" / "profiles" / p["id"]).is_dir(), "隔离目录没建"
+        assert p["color"].startswith("#") and len(p["color"]) == 7, "没自动分配颜色"
 
         out = call("POST", f"/api/profiles/{p['id']}/launch", {})
         assert "command" not in out, "接口不该回显启动命令(可能含代理密码)"
@@ -128,8 +232,9 @@ def main():
         time.sleep(0.5)
         assert call("GET", "/api/profiles")["profiles"][0]["running"] is False
 
-        call("PUT", f"/api/profiles/{p['id']}", {"name": "改名了"})
-        assert call("GET", "/api/profiles")["profiles"][0]["name"] == "改名了"
+        call("PUT", f"/api/profiles/{p['id']}", {"name": "改名了", "color": "#9333ea"})
+        renamed = call("GET", "/api/profiles")["profiles"][0]
+        assert renamed["name"] == "改名了" and renamed["color"] == "#9333ea"
         call("DELETE", f"/api/profiles/{p['id']}?wipe=1")
         assert call("GET", "/api/profiles")["profiles"] == []
         assert not (tmp / "data" / "profiles" / p["id"]).exists()
