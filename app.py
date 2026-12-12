@@ -48,7 +48,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -3376,17 +3376,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
 .hero div{max-width:1080px;margin:auto;position:relative;z-index:1}
 .hero h1{font-size:32px;letter-spacing:1px}.hero p{opacity:.9;margin-top:10px;font-size:15px}
 .wrap{max-width:1080px;margin:-36px auto 60px;padding:0 24px;position:relative;z-index:2}
-.bar{background:rgba(255,255,255,.85);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:20px;padding:16px 20px;display:flex;gap:12px;align-items:center;box-shadow:0 12px 32px rgba(37,99,235,.12);flex-wrap:wrap}
-.bar .grow{flex:1}.search{padding:10px 14px;border:1.5px solid var(--line);border-radius:12px;font:inherit;min-width:200px}.search:focus{outline:none;border-color:var(--blue)}
-.copybtn{padding:2px 10px;border-radius:999px;background:#eef2ff;color:var(--deep);font-size:12px;margin-left:6px}.hint{color:var(--muted);font-size:13px}
+.bar{background:rgba(255,255,255,.85);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:20px;padding:14px 18px;display:flex;gap:10px;align-items:center;box-shadow:0 12px 32px rgba(37,99,235,.12);flex-wrap:wrap}
+.bar .grow{flex:1}.bar button{white-space:nowrap;padding:9px 15px}
+#browserInfo{max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.search{padding:9px 14px;border:1.5px solid var(--line);border-radius:12px;font:inherit;min-width:190px}.search:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.13)}
+.copybtn{padding:2px 10px;border-radius:999px;background:#eef2ff;color:var(--deep);font-size:12px;margin-left:6px;white-space:nowrap;flex:none}.hint{color:var(--muted);font-size:13px;line-height:1.6}
 button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px;transition:.18s}
+button:disabled{opacity:.55;cursor:not-allowed;transform:none!important}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+*{scrollbar-width:thin;scrollbar-color:#c7d2fe transparent}
+::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:#c7d2fe;border-radius:99px}::-webkit-scrollbar-track{background:transparent}
 .btn{background:linear-gradient(120deg,var(--blue),var(--purple));color:#fff;font-weight:600;box-shadow:0 6px 16px rgba(37,99,235,.35)}
 .btn:hover{transform:translateY(-1px);box-shadow:0 10px 22px rgba(37,99,235,.4)}
 .btn-ghost{background:#fff;border:1px solid var(--line);color:var(--ink)}
 .btn-ghost:hover{border-color:var(--blue);color:var(--blue)}
 .btn-exit{background:#fff;border:1px solid #fecaca;color:#dc2626;font-weight:600}
 .btn-exit:hover{background:#fef2f2;border-color:#dc2626}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px;margin-top:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:14px;margin-top:16px}
 .card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:14px 16px 12px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative}
 .card::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:var(--c,var(--blue))}
 .card:hover{transform:translateY(-3px);box-shadow:0 14px 30px rgba(37,99,235,.15)}
@@ -3395,9 +3401,11 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .swatches input{position:absolute;opacity:0;width:0}
 .swatches .sw{display:block;width:30px;height:30px;border-radius:50%;border:3px solid transparent;transition:.15s}
 .swatches label:has(input:checked) .sw{border-color:#fff;box-shadow:0 0 0 2.5px var(--ink);transform:scale(1.12)}
-.card h3{font-size:16px;display:flex;align-items:center;gap:8px}
+.card h3{font-size:16px;display:flex;align-items:center;gap:8px;min-width:0}
+.card h3 .pname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .avatar{width:30px;height:30px;border-radius:9px;background:linear-gradient(120deg,#dbeafe,#ede9fe);display:grid;place-items:center;color:var(--blue);flex:none}
-.meta{color:var(--muted);font-size:12.5px;margin-top:7px;line-height:1.55;word-break:break-all}
+.meta{color:var(--muted);font-size:12.5px;margin-top:7px;line-height:1.6;overflow-wrap:anywhere}
+.meta .tag{margin-bottom:4px}
 .sites{margin-top:7px;max-height:132px;overflow-y:auto;display:flex;flex-direction:column;gap:3px}
 .siterow{display:flex;align-items:center;gap:6px;font-size:13px;line-height:1.35;background:#f8faff;border:1px solid #e8edff;border-radius:8px;padding:3px 8px}
 .siterow .site{color:var(--deep);font-weight:600;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%}
@@ -3410,41 +3418,69 @@ button{border:0;cursor:pointer;font:inherit;border-radius:12px;padding:10px 18px
 .moremenu button{display:block;width:100%;text-align:left;background:none;padding:8px 12px;border-radius:8px;font-size:14px;white-space:nowrap}
 .moremenu button:hover{background:#eef2ff}
 .moremenu button.danger{color:#dc2626}
-.siterow-form{display:flex;gap:8px;margin-top:8px}.siterow-form input{flex:1}
+.siterow-form{display:flex;gap:8px;margin-top:8px}.siterow-form input{flex:1;min-width:0}
+#siteRows{max-height:240px;overflow-y:auto;padding-right:2px}
 .siterow-form .del{flex:none;padding:6px 12px;background:#fff;border:1px solid var(--line);color:#dc2626;border-radius:10px}
 .tag{display:inline-block;padding:2px 10px;border-radius:999px;background:#eef2ff;color:var(--deep);font-size:12px;margin-right:6px}
-.dot{width:9px;height:9px;border-radius:50%;background:#cbd5e1;display:inline-block}
+.dot{width:9px;height:9px;border-radius:50%;background:#cbd5e1;display:inline-block;flex:none}
 .dot.on{background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.18)}
 .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:nowrap}
 .actions button{padding:7px 14px;border-radius:10px;white-space:nowrap;font-size:14px;line-height:1.2}
 .actions .btn{flex:1}
-.grouphead{display:flex;align-items:center;gap:12px;margin:26px 0 4px}
+.grouphead{display:flex;align-items:center;gap:10px;margin:26px 0 4px;flex-wrap:wrap}
+.grouphead h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60%}
+.grouphead button{white-space:nowrap}
 .grouphead h2{font-size:19px}.grouphead .hint{flex:1}
 .grouphead button{padding:7px 14px}
 .nodesel{width:100%;margin-top:9px;padding:7px 10px;border:1.5px solid var(--line);border-radius:12px;font:inherit;background:#f8faff;color:var(--ink)}
 .nodesel:focus{outline:none;border-color:var(--blue)}
-.nodelist{margin-top:8px;display:flex;flex-direction:column;gap:8px}
+.nodelist{margin-top:8px;display:flex;flex-direction:column;gap:8px;max-height:230px;overflow-y:auto;padding-right:2px}
 .noderow{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1.5px solid var(--line);border-radius:12px;font-size:14px}
 .noderow.cur{border-color:var(--blue);background:#eef2ff}
-.noderow input{width:auto}.noderow .grow{flex:1;word-break:break-all}
+.noderow input{width:auto}.noderow .grow{flex:1;overflow-wrap:anywhere;min-width:0}
+.noderow button{flex:none}
 .noderow button{padding:5px 12px;border-radius:9px;background:#fff;border:1px solid var(--line);color:#dc2626}
 .noderow button:hover{border-color:#dc2626}
 .empty{text-align:center;color:var(--muted);padding:70px 0;background:#fff;border:1px dashed var(--line);border-radius:20px;margin-top:20px}
-dialog{border:0;border-radius:20px;padding:0;width:min(520px,92vw);box-shadow:0 24px 60px rgba(20,20,43,.3)}
-dialog::backdrop{background:rgba(20,20,43,.45)}
-.form{padding:28px}.form h2{font-size:20px;margin-bottom:6px}.form label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
-.form input,.form textarea{width:100%;padding:11px 14px;border:1.5px solid var(--line);border-radius:12px;font:inherit}
+dialog{border:0;border-radius:20px;padding:0;width:min(560px,94vw);max-height:92dvh;box-shadow:0 24px 60px rgba(20,20,43,.3);overflow:hidden}
+dialog[open]{display:flex;flex-direction:column}
+dialog.wide{width:min(800px,94vw)}
+dialog.mid{width:min(640px,94vw)}
+dialog::backdrop{background:rgba(20,20,43,.45);backdrop-filter:blur(2px)}
+.form{padding:0 28px 24px;overflow-y:auto;overscroll-behavior:contain}
+.dlg-head{position:sticky;top:0;z-index:3;background:#fff;padding:20px 0 10px;cursor:move;user-select:none;touch-action:none;border-bottom:1px solid #eef1f8}
+.dlg-head h2{font-size:20px;margin-bottom:4px;padding-right:40px}
+.dlg-x{position:absolute;top:16px;right:0;width:34px;height:34px;padding:0;border-radius:50%;background:#f1f5f9;color:var(--muted);font-size:17px;line-height:1}
+.dlg-x:hover{background:#fee2e2;color:#dc2626}
+.form label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
+.form input,.form textarea,.form select{width:100%;padding:10px 13px;border:1.5px solid var(--line);border-radius:12px;font:inherit;background:#fff;color:var(--ink)}
+.form select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
+.sect{font-size:14px;font-weight:700;margin:22px 0 2px;padding-top:16px;border-top:1px solid #eef1f8;color:var(--ink)}
+.sect:first-of-type{border-top:0;padding-top:4px}
+.checkrow{display:flex!important;align-items:center;gap:8px;font-size:14px!important;color:var(--ink)!important;cursor:pointer}
+.checkrow input{width:auto!important;flex:none}
+.inline-row{display:flex;gap:8px}.inline-row input{flex:1;min-width:0}.inline-row button{flex:none;white-space:nowrap}
 .form textarea{resize:vertical;min-height:76px;word-break:break-all}
 .form input:focus,.form textarea:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
 .modes{display:flex;gap:8px;margin-top:6px}
 .modes label{flex:1;margin:0;padding:10px;border:1.5px solid var(--line);border-radius:12px;text-align:center;cursor:pointer;font-size:14px;color:var(--ink)}
 .modes input{width:auto;margin-right:6px}
 .modes label:has(input:checked){border-color:var(--blue);background:#eef2ff;color:var(--deep);font-weight:600}
-.form .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.form .foot{display:flex;gap:10px;margin-top:24px}.form .foot .btn{flex:1}
-#toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--ink);color:#fff;padding:12px 22px;border-radius:999px;transition:.25s;z-index:9;font-size:14px}
+.form .row{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.form .foot{display:flex;gap:10px;margin-top:24px;position:sticky;bottom:-24px;background:#fff;padding:14px 0 2px;border-top:1px solid #eef1f8;z-index:3}
+.form .foot .btn{flex:1}.form .foot button{padding:11px 20px}
+#toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--ink);color:#fff;padding:12px 22px;border-radius:999px;transition:.25s;z-index:9999;font-size:14px;max-width:92vw;text-align:center;box-shadow:0 12px 30px rgba(20,20,43,.35);pointer-events:none}
 #toast.show{transform:translateX(-50%)}
 footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;line-height:2}
+@media (max-width:680px){
+.hero{padding:30px 18px 52px}.hero h1{font-size:24px}.wrap{padding:0 12px}
+.bar{padding:12px}.bar .grow{display:none}#browserInfo{max-width:100%;flex:1 1 100%}
+.search{flex:1 1 100%;min-width:0}.bar button{flex:1 1 auto}
+.form{padding:0 18px 18px}.form .row{grid-template-columns:1fr}
+.form .foot{bottom:-18px}.modes label{padding:9px 4px;font-size:13px}
+.actions button{padding:7px 10px;font-size:13.5px}
+.siterow-form{flex-wrap:wrap}.siterow-form input{flex:1 1 42%}
+}
 </style></head><body>
 <header class="hero"><div><h1>小葭多账号隔离浏览器 <span style="font-size:16px;opacity:.85">v__XPB_VERSION__</span></h1>
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 不存密码 · 不联网上报</p></div></header>
@@ -3464,26 +3500,29 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 </main>
 <footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报<br>小葭多账号隔离浏览器 v__XPB_VERSION__ · 升级覆盖前先点工具栏「退出」(或双击 stop_windows.bat),关页面不算退出</footer>
 
-<dialog id="dlg"><form class="form" method="dialog" onsubmit="return saveProfile(event)">
-<h2 id="formTitle">新建环境</h2><p class="hint">名称必填,其余按需填</p>
+<dialog id="dlg" class="wide"><form class="form" method="dialog" onsubmit="return saveProfile(event)">
+<div class="dlg-head"><h2 id="formTitle">新建环境</h2><p class="hint">名称必填,其余按需填 · 拖标题栏可移动弹窗,双击回居中</p><button type="button" class="dlg-x" title="关闭" onclick="dlg.close()">✕</button></div>
+<div class="sect">基本</div>
 <input type="hidden" id="f_id">
-<label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01">
-<label>分组(可空,如:Hark 账号组;同组可一键全开全关)</label>
-<input id="f_group" list="groupList" placeholder="如:Hark 账号组"><datalist id="groupList"></datalist>
-<label>网站 + 账号(一个网站一行,对应账号备注;只记账号,不存密码——密码靠浏览器自带保存)</label>
+<div class="row"><div><label>环境名称 *</label><input id="f_name" required placeholder="如:Hark 账号 01"></div>
+<div><label>分组(可空,同组可一键全开全关)</label>
+<input id="f_group" list="groupList" placeholder="如:Hark 账号组"><datalist id="groupList"></datalist></div></div>
+<div class="sect">网站 + 账号</div>
+<label>一个网站一行,对应账号备注;只记账号,不存密码——密码靠浏览器自带保存</label>
 <div id="siteRows"></div>
 <button type="button" class="btn-ghost" style="margin-top:8px;padding:7px 14px" onclick="addSiteRow()">＋ 添加网站</button>
 <p class="hint">第一个网站是启动时默认打开的;卡片上点网站名可打开,点复制可复制账号。</p>
-<label>快捷键(启动/聚焦这个环境;管理界面内可用,Windows 下系统级也可用)</label>
-<select id="f_hotkey" class="nodesel" style="margin-top:0">
+<div class="row"><div><label>快捷键(启动/聚焦;界面内可用,Windows 系统级也可用)</label>
+<select id="f_hotkey">
 <option value="">不绑</option>
 <option value="1">Ctrl+Alt+1</option><option value="2">Ctrl+Alt+2</option>
 <option value="3">Ctrl+Alt+3</option><option value="4">Ctrl+Alt+4</option>
 <option value="5">Ctrl+Alt+5</option><option value="6">Ctrl+Alt+6</option>
 <option value="7">Ctrl+Alt+7</option><option value="8">Ctrl+Alt+8</option>
-<option value="9">Ctrl+Alt+9</option></select>
-<label>标记颜色(卡片色条 + 窗口标题圆点 + 页面顶部色条同色)</label>
-<div class="swatches" id="f_colors"></div>
+<option value="9">Ctrl+Alt+9</option></select></div>
+<div><label>标记颜色(卡片色条 + 标题圆点 + 页面色条同色)</label>
+<div class="swatches" id="f_colors"></div></div></div>
+<div class="sect">出口</div>
 <label>出口方式</label>
 <div class="modes">
 <label><input type="radio" name="proxy_mode" value="none" onchange="toggleMode()">直连</label>
@@ -3492,13 +3531,12 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 </div>
 <div id="box_proxy"><label>代理(HTTP / SOCKS5)</label><input id="f_proxy" placeholder="如:socks5://127.0.0.1:1080 或 http://127.0.0.1:7890"></div>
 <div id="box_node"><label>订阅地址(可选,填了可一键拉全部节点;含 token 不回显,留空=不改)</label>
-<div style="display:flex;gap:8px"><input id="f_subscription_url" style="flex:1" placeholder="粘贴订阅链接 https://…">
+<div class="inline-row"><input id="f_subscription_url" placeholder="粘贴订阅链接 https://…">
 <button type="button" class="btn-ghost" id="btnRefreshSub" onclick="refreshSubForm()">刷新订阅</button></div>
 <p class="hint" id="subHint"></p>
-<label style="display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink)">
-<input type="checkbox" id="f_clear_subscription" style="width:auto">清除已保存的订阅地址(已拉的节点保留)</label>
+<label class="checkrow"><input type="checkbox" id="f_clear_subscription">清除已保存的订阅地址(已拉的节点保留)</label>
 <label>订阅定时自动刷新(后台自动拉,失败不打扰,卡片显示上次结果)</label>
-<select id="f_subscription_auto_hours" class="nodesel" style="margin-top:0">
+<select id="f_subscription_auto_hours">
 <option value="0">关(只手动刷新)</option><option value="6">每 6 小时</option>
 <option value="12">每 12 小时</option><option value="24">每 24 小时</option></select>
 <label>已保存的节点(点选为当前使用,可存多个备用;订阅节点刷新时整表更新,手动添加的保留)</label>
@@ -3506,22 +3544,22 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>添加节点链接(vless / trojan / ss / hysteria2,一行一个可粘多条)</label>
 <textarea id="f_node_link" placeholder="粘贴 vless://… 之类的分享链接,一行一个;启动时自动起本地核心转换"></textarea>
 <p class="hint" id="nodeHint"></p>
-<label style="display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink)">
-<input type="checkbox" id="f_auto_switch" style="width:auto">自动切换:启动时选可用节点,运行中当前节点失效自动切下一个</label>
+<label class="checkrow"><input type="checkbox" id="f_auto_switch">自动切换:启动时选可用节点,运行中当前节点失效自动切下一个</label>
 <label>自动检查间隔(分钟,1-120)</label>
 <input id="f_auto_interval_min" type="number" min="1" max="120" value="5" style="max-width:160px">
 <p class="hint">手动切换后本次运行暂停自动切换,重启环境后恢复。</p></div>
+<div class="sect">高级(可空)</div>
 <div class="row"><div><label>语言</label><input id="f_lang" placeholder="如:en-US / zh-CN"></div>
 <div><label>时区</label><input id="f_timezone" placeholder="如:America/New_York"></div></div>
-<label>User-Agent(可空,空=默认)</label><input id="f_user_agent" placeholder="留空用浏览器默认 UA">
-<label>备注</label><input id="f_note" placeholder="给自己看的备注">
+<div class="row"><div><label>User-Agent(空=默认)</label><input id="f_user_agent" placeholder="留空用浏览器默认 UA"></div>
+<div><label>备注</label><input id="f_note" placeholder="给自己看的备注"></div></div>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlg.close()">取消</button>
 <button class="btn">保存</button></div></form></dialog>
 
-<dialog id="dlgSettings"><form class="form" method="dialog" onsubmit="return saveSettings(event)">
-<h2>设置</h2><p class="hint" id="detectedInfo"></p>
+<dialog id="dlgSettings" class="mid"><form class="form" method="dialog" onsubmit="return saveSettings(event)">
+<div class="dlg-head"><h2>设置</h2><p class="hint" id="detectedInfo"></p><button type="button" class="dlg-x" title="关闭" onclick="dlgSettings.close()">✕</button></div>
 <label>浏览器(留空=自动探测,推荐 Chrome)</label>
-<div style="display:flex;gap:8px"><input id="s_browser_path" style="flex:1" placeholder="点右边「选择…」选 Chrome/Edge 的 exe 或桌面快捷方式">
+<div class="inline-row"><input id="s_browser_path" placeholder="点右边「选择…」选 Chrome/Edge 的 exe 或桌面快捷方式">
 <button type="button" class="btn-ghost" id="btnPickBrowser" onclick="pickBrowser()">选择…</button></div>
 <p class="hint" id="browserLabelInfo"></p>
 <label>节点核心路径(留空=自动探测 bin/ 文件夹与系统 PATH)</label>
@@ -3536,8 +3574,8 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgSettings.close()">取消</button>
 <button class="btn">保存</button></div></form></dialog>
 
-<dialog id="dlgImport"><form class="form" method="dialog" onsubmit="return importLinks(event)">
-<h2>批量导入节点</h2><p class="hint">一行一个分享链接(vless / trojan / ss / hysteria2),链接备注名当环境名</p>
+<dialog id="dlgImport" class="mid"><form class="form" method="dialog" onsubmit="return importLinks(event)">
+<div class="dlg-head"><h2>批量导入节点</h2><p class="hint">一行一个分享链接(vless / trojan / ss / hysteria2),链接备注名当环境名</p><button type="button" class="dlg-x" title="关闭" onclick="dlgImport.close()">✕</button></div>
 <label>节点链接(可多行)</label><textarea id="i_links" style="min-height:140px" placeholder="vless://…#美国节点&#10;trojan://…#日本节点"></textarea>
 <label>起始网址(可选,全部环境共用)</label><input id="i_start_url" placeholder="如:hark.com">
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgImport.close()">取消</button>
@@ -3545,7 +3583,10 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
-function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
+function toast(m){const t=$('toast');const open=document.querySelector('dialog[open]');
+  (open||document.body).appendChild(t);  // 弹窗在 top layer,toast 搬进去才看得见
+  t.textContent=m;t.classList.add('show');clearTimeout(t._h);
+  t._h=setTimeout(()=>t.classList.remove('show'),2600)}
 const TOKEN='__XPB_TOKEN__';
 async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':TOKEN};
   const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),opt.timeoutMs||20000);
@@ -3561,6 +3602,7 @@ async function load(){
   try{const d=await api('/api/profiles');profiles=d.profiles;
   $('browserInfo').textContent=d.browser_path?('浏览器:'+(d.browser_label?d.browser_label+' · ':'')+d.browser_path)
     :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在设置里点「选择…」选浏览器');
+  $('browserInfo').title=$('browserInfo').textContent;
   $('browserLabelInfo').textContent=d.browser_label?('当前使用:'+d.browser_label):'';
   $('detectedInfo').textContent=d.detected.length?('自动探测到:'+d.detected.map(x=>x.name).join('、')):'没探测到浏览器,请手填路径';
   $('s_browser_path').value=d.browser_path||'';
@@ -3583,7 +3625,7 @@ function renderProfiles(){
     $('groups').innerHTML='<div class="empty">没有匹配「'+esc(q)+'」的环境</div>';return}
   const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
     <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
-    ${esc(p.name)}<span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
+    <span class="pname" title="${esc(p.name)}">${esc(p.name)}</span><span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
     ${(p.sites||[]).length?`<div class="sites">${p.sites.map(s=>`<div class="siterow">
       <span class="site" title="打开 ${esc(s.url)}" onclick="openSite('${p.id}','${s.id}')">${esc(s.url.replace(/^https?:\/\//,''))}</span>
       ${s.account?`<span class="acct" title="${esc(s.account)}">${esc(s.account)}</span><button class="copybtn" onclick="copyText('${esc(s.account)}')">复制</button>`
@@ -3854,6 +3896,33 @@ document.addEventListener('keydown',async e=>{
     else{await api(`/api/profiles/${p.id}/launch`,{method:'POST'});
       toast('已启动「'+p.name+'」');setTimeout(load,600)}}
   catch(err){toast(err.message)}});
+// 弹窗拖动:拖标题栏移动,双击回居中;位置夹在窗口内(标题栏始终可见)
+function centerDialog(d){d.style.position='';d.style.left='';d.style.top='';d.style.margin=''}
+document.querySelectorAll('dialog').forEach(d=>{
+  const head=d.querySelector('.dlg-head');if(!head)return;
+  head.addEventListener('dblclick',e=>{if(!e.target.closest('button'))centerDialog(d)});
+  head.addEventListener('pointerdown',e=>{
+    if(e.button!==0||e.target.closest('button'))return;
+    const r=d.getBoundingClientRect();
+    d.style.position='fixed';d.style.margin='0';
+    d.style.left=r.left+'px';d.style.top=r.top+'px';
+    const dx=e.clientX-r.left,dy=e.clientY-r.top;
+    head.setPointerCapture(e.pointerId);
+    const move=ev=>{
+      const w=d.offsetWidth;
+      d.style.left=Math.min(Math.max(ev.clientX-dx,-w+140),innerWidth-140)+'px';
+      d.style.top=Math.min(Math.max(ev.clientY-dy,0),innerHeight-56)+'px'};
+    const up=()=>{head.removeEventListener('pointermove',move);
+      head.removeEventListener('pointerup',up)};
+    head.addEventListener('pointermove',move);
+    head.addEventListener('pointerup',up);
+    e.preventDefault()});
+  d.addEventListener('close',()=>centerDialog(d));  // 下次打开回居中
+});
+addEventListener('resize',()=>document.querySelectorAll('dialog[open]').forEach(d=>{
+  if(!d.style.left)return;const r=d.getBoundingClientRect();
+  d.style.left=Math.min(Math.max(r.left,-d.offsetWidth+140),innerWidth-140)+'px';
+  d.style.top=Math.min(Math.max(r.top,0),innerHeight-56)+'px'}));
 load();setInterval(load,5000);
 </script></body></html>
 """

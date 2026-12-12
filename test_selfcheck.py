@@ -927,10 +927,15 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.5.2"
+        assert call("GET", "/api/health")["version"] == "0.5.3"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.5.2" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.5.3" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
+        for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
+                     "pointerdown", "centerDialog", "max-height:92dvh",
+                     "@media (max-width:680px)"):
+            assert mark in index, f"界面优化标记缺失:{mark}"
         assert "__XPB_VERSION__" not in index
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown",
                                      method="POST", data=b"{}",
