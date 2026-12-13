@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.12"
+VERSION = "0.6.13"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -5695,7 +5695,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
 .hero::after{content:"";position:absolute;inset:0;background:radial-gradient(600px 300px at 85% -50px,rgba(255,255,255,.25),transparent),radial-gradient(500px 260px at 5% 120%,rgba(255,255,255,.18),transparent)}
 .hero div{max-width:1080px;margin:auto;position:relative;z-index:1}
 .hero h1{font-size:32px;letter-spacing:1px}.hero p{opacity:.9;margin-top:10px;font-size:15px}
-.wrap{max-width:1080px;margin:-36px auto 60px;padding:0 24px;position:relative;z-index:2}
+.wrap{max-width:1320px;margin:-36px auto 60px;padding:0 24px;position:relative;z-index:2}
+.layout{display:flex;gap:16px;align-items:flex-start;margin-top:16px}
+.side{flex:none;width:190px;position:sticky;top:16px;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:18px;padding:12px;box-shadow:0 12px 32px rgba(37,99,235,.10)}
+.side h3{font-size:13px;color:var(--muted);margin:2px 6px 8px;letter-spacing:1px}
+.sideitem{display:flex;align-items:center;gap:7px;width:100%;text-align:left;background:none;padding:9px 10px;border-radius:11px;font-size:14px;color:var(--ink)}
+.sideitem:hover{background:#eef2ff}.sideitem.cur{background:linear-gradient(120deg,var(--blue),var(--purple));color:#fff;font-weight:600}
+.sideitem .gname{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sideitem .cnt{font-size:12px;opacity:.75;flex:none}.sideitem .run{width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none}
+.maincol{flex:1;min-width:0}.maincol .grid{margin-top:0}.maincol .grouphead:first-child{margin-top:2px}
+.foldbtn{padding:7px 12px!important}
+@media (max-width:860px){.layout{flex-direction:column}.side{width:100%;position:static;display:flex;flex-wrap:wrap;gap:6px}.side h3{width:100%}.sideitem{width:auto}}
 .bar{background:rgba(255,255,255,.85);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:20px;padding:14px 18px;display:flex;gap:10px;align-items:center;box-shadow:0 12px 32px rgba(37,99,235,.12);flex-wrap:wrap}
 .bar .grow{flex:1}.bar button{white-space:nowrap;padding:9px 15px}
 #browserInfo{max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -5824,7 +5834,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
 <button class="btn" onclick="openForm()">＋ 新建环境</button>
 </div>
-<div id="groups"></div>
+<div class="layout"><aside class="side" id="sidebar"></aside><div class="maincol"><div id="groups"></div></div></div>
 <div class="empty" id="empty" style="display:none">还没有环境,点「新建环境」创建第一个吧</div>
 </main>
 <footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报<br>小葭多账号隔离浏览器 v__XPB_VERSION__ · 升级覆盖前先点工具栏「退出」(或双击 stop_windows.bat),关页面不算退出</footer>
@@ -6006,6 +6016,9 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
 let expandedImportIds=new Set();
+let curGroup=null,collapsedGroups=new Set(JSON.parse(localStorage.getItem('xpbCollapsed')||'[]'));
+function selectGroup(g){curGroup=g;renderProfiles()}
+function toggleGroup(g){collapsedGroups.has(g)?collapsedGroups.delete(g):collapsedGroups.add(g);localStorage.setItem('xpbCollapsed',JSON.stringify([...collapsedGroups]));renderProfiles()}
 function toggleImportedSites(id){expandedImportIds.has(id)?expandedImportIds.delete(id):expandedImportIds.add(id);renderProfiles()}
 function toast(m){const t=$('toast');const open=document.querySelector('dialog[open]');
   (open||document.body).appendChild(t);  // 弹窗在 top layer,toast 搬进去才看得见
@@ -6123,17 +6136,27 @@ function renderProfiles(){
         <button class="danger" onclick="del('${p.id}')">删除环境</button>
       </span></span>
     </div></article>`;
+  const allNames=[...new Set(profiles.map(p=>p.group||''))];
+  const allOrdered=allNames.filter(g=>g).concat(allNames.includes('')?['']:[]);
+  if(curGroup!==null&&!allOrdered.includes(curGroup))curGroup=null;
+  $('sidebar').innerHTML='<h3>分组</h3>'
+    +`<button class="sideitem ${curGroup===null?'cur':''}" onclick="selectGroup(null)"><span class="gname">全部环境</span>${profiles.some(p=>p.running)?'<span class="run"></span>':''}<span class="cnt">${profiles.length}</span></button>`
+    +allOrdered.map((g,gi)=>{const its=profiles.filter(p=>(p.group||'')===g);
+      return `<button class="sideitem ${curGroup===g?'cur':''}" onclick="selectGroup(allGroups[${gi}])" title="${esc(g||'未分组')}"><span class="gname">${esc(g||'未分组')}</span>${its.some(p=>p.running)?'<span class="run"></span>':''}<span class="cnt">${its.length}</span></button>`}).join('');
+  window.allGroups=allOrdered;
   const groupNames=[...new Set(shown.map(p=>p.group||''))];
-  const ordered=groupNames.filter(g=>g).concat(groupNames.includes('')?['']:[]);
+  let ordered=groupNames.filter(g=>g).concat(groupNames.includes('')?['']:[]);
+  if(curGroup!==null)ordered=ordered.filter(g=>g===curGroup);
   lastGroups=ordered;
   $('groups').innerHTML=ordered.map((g,gi)=>{
     const items=shown.filter(p=>(p.group||'')===g);
-    const head=(ordered.length>1||g)?`<div class="grouphead"><h2>${esc(g||'未分组')}</h2>
-      <span class="hint">${items.length} 个环境 · ${items.filter(p=>p.running).length} 运行中</span>
+    const folded=collapsedGroups.has(g)&&!q;
+    const head=`<div class="grouphead"><button class="btn-ghost foldbtn" onclick="toggleGroup(lastGroups[${gi}])" title="${folded?'展开':'折叠'}">${folded?'▸':'▾'}</button><h2>${esc(g||'未分组')}</h2>
+      <span class="hint">${items.length} 个环境 · ${items.filter(p=>p.running).length} 运行中${folded?' · 已折叠':''}</span>
       <button class="btn-ghost" onclick="groupAct(lastGroups[${gi}],'launch')">一键全开</button>
-      <button class="btn-ghost" onclick="groupAct(lastGroups[${gi}],'stop')">一键全关</button></div>`:'';
-    return head+'<div class="grid">'+items.map(cardHtml).join('')+'</div>';
-  }).join('');
+      <button class="btn-ghost" onclick="groupAct(lastGroups[${gi}],'stop')">一键全关</button></div>`;
+    return head+(folded?'':'<div class="grid">'+items.map(cardHtml).join('')+'</div>');
+  }).join('')||'<div class="empty">这个分组下没有环境</div>';
 }
 async function act(id,action){try{await api(`/api/profiles/${id}/${action}`,{method:'POST'});
   toast(action==='launch'?'已启动':'已关闭');setTimeout(load,600)}catch(e){toast(e.message)}}

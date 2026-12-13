@@ -439,14 +439,14 @@ def unit_tests():
     _dump = json.dumps(_pool_store) + json.dumps(_out)
     assert "POOL_SECRET" not in _dump, "密码绝不进配置/结果"
     assert _pool_store["profiles"][0]["sites"][-1]["account"] == "wz"
-    # v0.6.12:严格串行 打开->导入->关窗->下一个,不堆窗口
+    # v0.6.13:严格串行 打开->导入->关窗->下一个,不堆窗口
     assert _events == [("launch", "pool1"), ("import", 1), ("stop", "pool1"),
                        ("launch", "pool2"), ("import", 1), ("stop", "pool2")], _events
     assert all("窗口已自动关闭" in r["message"] for r in _out["results"])
     _prog = app.pw_distribute_progress()
     assert _prog["done"] and not _prog["active"] and _prog["total"] == 2
     assert len(_prog["results"]) == 2 and "POOL_SECRET" not in json.dumps(_prog)
-    # v0.6.12:原本运行中不关;manual 保留窗口;fail 关窗且跳过继续
+    # v0.6.13:原本运行中不关;manual 保留窗口;fail 关窗且跳过继续
     _pool_store2 = {"profiles": [
         {"id": "run1", "name": "运行中", "start_url": "hark.com"},
         {"id": "man1", "name": "需手动", "start_url": "hark.com"},
@@ -1830,10 +1830,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.12"
+        assert call("GET", "/api/health")["version"] == "0.6.13"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.12" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.13" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
@@ -1860,7 +1860,7 @@ def main():
                      "startPwProgress", "vuProgress",
                      "导入完自动关窗口再开下一个"):
             assert mark in index, f"密码池界面标记缺失:{mark}"
-        # v0.6.12 分发进度接口
+        # v0.6.13 分发进度接口
         _prog_api = call("GET", "/api/password-pool/progress")
         assert _prog_api["ok"] and "total" in _prog_api and "results" in _prog_api
         for _bad_body in ({"csv_text": "a,b\n1,2", "profile_ids": ["x"]},
