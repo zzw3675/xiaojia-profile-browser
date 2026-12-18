@@ -1381,6 +1381,49 @@ def unit_tests():
     for needle in ("清理缓存", "清理全部缓存", "clearCache", "clearAllCache",
                    "占用", "不清 Cookie"):
         assert needle in app.INDEX_HTML, needle
+    # 默认搜索引擎(v0.6.15):设置解析 + Preferences 三种情况
+    assert app.search_engine_of({}) == "bing"
+    assert app.search_engine_of({"default_search_engine": "google"}) == "google"
+    assert app.search_engine_of({"default_search_engine": "none"}) == "none"
+    assert app.search_engine_of({"default_search_engine": "junk"}) == "bing"
+    _se_root = Path(tempfile.mkdtemp(prefix="xpb-se-"))
+    _old_root = app.PROFILES_ROOT
+    app.PROFILES_ROOT = _se_root
+    try:
+        # ① 无 Preferences:建最小 JSON
+        assert app.apply_search_engine("p1", "bing") is True
+        _prefs = json.loads((_se_root / "p1" / "Default" /
+                             "Preferences").read_text(encoding="utf-8"))
+        _tpl = _prefs["default_search_provider_data"]["template_url_data"]
+        assert _tpl["short_name"] == "Bing" and _tpl["keyword"] == "bing.com"
+        assert "{searchTerms}" in _tpl["url"] and _tpl["is_active"] == 1
+        assert _prefs["default_search_provider"]["enabled"] is True
+        assert _prefs["default_search_provider"]["search_url"] == _tpl["url"]
+        # ② 有 Preferences 含其他键:保留其他键,换 Google
+        _p2 = _se_root / "p2" / "Default"
+        _p2.mkdir(parents=True)
+        (_p2 / "Preferences").write_text(json.dumps(
+            {"homepage": "https://example.com",
+             "session": {"restore_on_startup": 4}}), encoding="utf-8")
+        assert app.apply_search_engine("p2", "google") is True
+        _prefs2 = json.loads((_p2 / "Preferences").read_text(encoding="utf-8"))
+        assert _prefs2["homepage"] == "https://example.com"
+        assert _prefs2["session"] == {"restore_on_startup": 4}
+        assert _prefs2["default_search_provider_data"][
+            "template_url_data"]["short_name"] == "Google"
+        # ③ 坏 JSON:跳过不崩、不改文件
+        _p3 = _se_root / "p3" / "Default"
+        _p3.mkdir(parents=True)
+        (_p3 / "Preferences").write_text("{坏掉的", encoding="utf-8")
+        assert app.apply_search_engine("p3", "bing") is False
+        assert (_p3 / "Preferences").read_text(encoding="utf-8") == "{坏掉的"
+        # none:什么都不写
+        assert app.apply_search_engine("p4", "none") is False
+        assert not (_se_root / "p4").exists()
+    finally:
+        app.PROFILES_ROOT = _old_root
+    for needle in ("默认搜索引擎", "s_search_engine", "default_search_engine"):
+        assert needle in app.INDEX_HTML, needle
     print("节点解析/配置生成单元测试通过 ✔")
 
 
@@ -1830,10 +1873,10 @@ def main():
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.13"
+        assert call("GET", "/api/health")["version"] == "0.6.15"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.13" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.6.15" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",

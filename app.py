@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.13"
+VERSION = "0.6.15"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -261,6 +261,97 @@ def sanitize_ip_check_url(raw, allow_empty=False):
             or not ("." in host or host == "localhost")):
         raise ValueError("IP 检测页地址不对,请填如 https://ip.sb")
     return url
+
+
+# ---------------------------------------------------------------- 默认搜索引擎(v0.6.15)
+# 全局设置 default_search_engine:bing(默认)/google/none(不干预)。
+# 每个环境启动前(浏览器未运行)把搜索引擎写进该 profile 的
+# Default/Preferences;运行中 Chrome 退出时会覆盖 Preferences,
+# 所以只在启动前写,运行中的环境下次启动自动生效。
+SEARCH_ENGINES = ("bing", "google", "none")
+DEFAULT_SEARCH_ENGINE = "bing"
+
+
+def search_engine_of(store):
+    """全局默认搜索引擎;旧配置无字段默认 Bing。"""
+    value = str((store or {}).get("default_search_engine", "")).strip().lower()
+    return value if value in SEARCH_ENGINES else DEFAULT_SEARCH_ENGINE
+
+
+def _search_provider_template(engine):
+    """Chrome Preferences 里 default_search_provider_data.template_url_data
+    的完整字段(缺字段 Chrome 可能判定损坏重置,故给全默认值)。"""
+    base = {
+        "short_name": "", "keyword": "", "favicon_url": "", "url": "",
+        "suggestions_url": "", "instant_url": "", "image_url": "",
+        "new_tab_url": "", "search_url_post_params": "",
+        "suggestions_url_post_params": "", "instant_url_post_params": "",
+        "image_url_post_params": "", "alternate_urls": [],
+        "input_encodings": ["UTF-8"], "date_created": "0",
+        "last_modified": "0", "prepopulate_id": 0,
+        "created_by_policy": False, "is_active": 1,
+        "safe_for_autoreplace": False, "last_visited": "0",
+        "usage_count": 0,
+    }
+    if engine == "bing":
+        base.update({
+            "short_name": "Bing", "keyword": "bing.com",
+            "url": "https://www.bing.com/search?q={searchTerms}&PC=U316&FORM=CHROMN",
+            "suggestions_url": "https://www.bing.com/osjson.aspx?query={searchTerms}&language={language}",
+            "favicon_url": "https://www.bing.com/sa/simg/favicon-trans-bg-blue-mg.ico",
+        })
+    elif engine == "google":
+        base.update({
+            "short_name": "Google", "keyword": "google.com",
+            "url": "https://www.google.com/search?q={searchTerms}",
+            "suggestions_url": "https://www.google.com/complete/search?client=chrome&q={searchTerms}",
+            "favicon_url": "https://www.google.com/favicon.ico",
+        })
+    return base
+
+
+def apply_search_engine(profile_id, engine):
+    """启动前把默认搜索引擎写进 profile 的 Default/Preferences。
+    engine=none 什么都不写;Preferences 不存在则建最小 JSON(Chrome
+    启动时合并其余默认);存在则读-改-写保留其他键;JSON 损坏跳过
+    不弄坏 profile。返回 True=已写入。"""
+    if engine not in ("bing", "google"):
+        return False
+    prefs_path = PROFILES_ROOT / profile_id / "Default" / "Preferences"
+    prefs = {}
+    if prefs_path.is_file():
+        try:
+            prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+        except Exception:
+            print(f"[search-engine] {profile_id} Preferences 损坏,跳过")
+            return False
+        if not isinstance(prefs, dict):
+            print(f"[search-engine] {profile_id} Preferences 格式不对,跳过")
+            return False
+    template = _search_provider_template(engine)
+    data = prefs.get("default_search_provider_data")
+    if not isinstance(data, dict):
+        data = {}
+    data["template_url_data"] = template
+    prefs["default_search_provider_data"] = data
+    prefs["default_search_provider"] = {
+        "enabled": True,
+        "name": template["short_name"],
+        "keyword": template["keyword"],
+        "search_url": template["url"],
+        "suggest_url": template["suggestions_url"],
+        "favicon_url": template["favicon_url"],
+    }
+    try:
+        prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = prefs_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(prefs_path)
+    except OSError as e:
+        print(f"[search-engine] {profile_id} Preferences 写入失败:{e}")
+        return False
+    return True
 
 
 def _ruleset_file(name):
@@ -613,6 +704,10 @@ def load_store():
             "first_open_ip_check": True,
             "ip_check_url": DEFAULT_IP_CHECK_URL,
             "ip_check_url2": DEFAULT_IP_CHECK_URL2,
+            "default_search_engine": DEFAULT_SEARCH_ENGINE,
+            "group_order": [],
+            "notes": "",
+            "notes_style": {"size": 15, "color": "#1c2430"},
             "profiles": []}
 
 
@@ -658,6 +753,50 @@ def save_store(store):
             "多半是文件夹权限不对或文件被占用——先点右上角「退出」"
             "彻底关掉工具再重新打开;还不行检查 data 文件夹"
             f"是不是只读。原始错误:{e}") from e
+
+
+def sanitize_group_order(raw):
+    """分组自定义顺序:字符串列表,去重、截断;新分组不在表里=排最后。"""
+    if not isinstance(raw, list):
+        raise ValueError("分组顺序格式不对")
+    out = []
+    for g in raw[:200]:
+        g = str(g).strip()[:40]
+        if g not in out:
+            out.append(g)
+    return out
+
+
+def sanitize_profile_order(raw):
+    """环境自定义顺序:环境 id 列表,去重;不在表里的环境按原顺序排最后。
+    顺序就存在 profiles 数组本身,组内显示按数组顺序筛选。"""
+    if not isinstance(raw, list):
+        raise ValueError("环境顺序格式不对")
+    out = []
+    for pid in raw[:2000]:
+        pid = str(pid).strip()[:80]
+        if pid and pid not in out:
+            out.append(pid)
+    return out
+
+
+NOTES_FONT_SIZES = (13, 15, 17, 20, 24)
+
+
+def sanitize_notes_style(raw):
+    """记事本字体设置:字号只收档位值,颜色只收 #rrggbb,非法回默认。"""
+    style = {"size": 15, "color": "#1c2430"}
+    if isinstance(raw, dict):
+        try:
+            size = int(raw.get("size"))
+        except (TypeError, ValueError):
+            size = 15
+        if size in NOTES_FONT_SIZES:
+            style["size"] = size
+        color = str(raw.get("color") or "").strip().lower()
+        if re.fullmatch(r"#[0-9a-f]{6}", color):
+            style["color"] = color
+    return style
 
 
 def sanitize_profile(raw, existing=None):
@@ -2225,6 +2364,12 @@ def launch_profile(store, profile, start_url_override="",
     if is_running(profile["id"]):
         raise RuntimeError("这个环境已经在运行了")
     (PROFILES_ROOT / profile["id"]).mkdir(parents=True, exist_ok=True)
+    # 默认搜索引擎(v0.6.15):启动前写进 profile Preferences,
+    # 失败不拦启动
+    try:
+        apply_search_engine(profile["id"], search_engine_of(store))
+    except Exception:
+        pass
     entry = {"core_proc": None, "core_port": None, "core_config": None, "core_log": None}
     migrate_profile_nodes(profile)
     mode = proxy_mode_of(profile)
@@ -5262,6 +5407,8 @@ class Handler(BaseHTTPRequestHandler):
                              "core": {"found": bool(core_path), "type": core_type,
                                       "path": core_path},
                              "route_mode": route_mode_of(store),
+                             "group_order": sanitize_group_order(
+                                 store.get("group_order") or []),
                              "first_open_ip_check":
                                  ip_check_settings(store)[0],
                              "ip_check_url": store.get(
@@ -5269,6 +5416,8 @@ class Handler(BaseHTTPRequestHandler):
                              "ip_check_url2": migrate_ip_check_url2(
                                  store.get("ip_check_url2",
                                            DEFAULT_IP_CHECK_URL2)),
+                             "default_search_engine":
+                                 search_engine_of(store),
                              "custom_direct_domains":
                                  store.get("custom_direct_domains") or [],
                              "custom_proxy_domains":
@@ -5278,6 +5427,14 @@ class Handler(BaseHTTPRequestHandler):
                              "ruleset_last": _ruleset_last,
                              "vault": vault_status(),
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
+        elif path == "/api/notes":
+            with _lock:
+                store = load_store()
+            notes = store.get("notes")
+            self._send_json({"ok": True,
+                             "notes": notes if isinstance(notes, str) else "",
+                             "style": sanitize_notes_style(
+                                 store.get("notes_style"))})
         elif path == "/api/core/download":
             self._send_json(dict(_core_download))
         elif path == "/api/backup/export":
@@ -5444,6 +5601,48 @@ class Handler(BaseHTTPRequestHandler):
                     store, body.get("profile_ids"), body.get("mode"),
                     body.get("text", ""))
                 self._send_json({"ok": True, **result})
+            elif path == "/api/profiles/order":
+                order = sanitize_profile_order(body.get("order"))
+                with _lock:
+                    store = load_store()
+                    by_id = {p["id"]: p for p in store["profiles"]}
+                    ranked = [by_id[pid] for pid in order if pid in by_id]
+                    rest = [p for p in store["profiles"]
+                            if p["id"] not in set(order)]
+                    store["profiles"] = ranked + rest
+                    save_store(store)
+                self._send_json({"ok": True,
+                                 "order": [p["id"]
+                                           for p in store["profiles"]]})
+            elif path == "/api/groups/order":
+                with _lock:
+                    store = load_store()
+                    store["group_order"] = sanitize_group_order(
+                        body.get("order"))
+                    save_store(store)
+                self._send_json({"ok": True,
+                                 "group_order": store["group_order"]})
+            elif path == "/api/notes":
+                # 内容和字体设置可分开存:只传 style 时不动笔记正文
+                if "notes" in body:
+                    notes = body.get("notes")
+                    if not isinstance(notes, str):
+                        raise ValueError("记事本内容格式不对")
+                    if len(notes) > 200000:
+                        raise ValueError("记事本内容太长了(上限 20 万字)")
+                else:
+                    notes = None
+                with _lock:
+                    store = load_store()
+                    if notes is not None:
+                        store["notes"] = notes
+                    if "style" in body:
+                        store["notes_style"] = sanitize_notes_style(
+                            body.get("style"))
+                    save_store(store)
+                self._send_json({"ok": True,
+                                 "style": sanitize_notes_style(
+                                     store.get("notes_style"))})
             elif path == "/api/groups/action":
                 action = str(body.get("action", ""))
                 if action not in ("launch", "stop"):
@@ -5529,6 +5728,12 @@ class Handler(BaseHTTPRequestHandler):
                     if "ip_check_url2" in body:
                         store["ip_check_url2"] = sanitize_ip_check_url(
                             body.get("ip_check_url2"), allow_empty=True)
+                    if "default_search_engine" in body:
+                        se = str(body.get(
+                            "default_search_engine", "")).strip().lower()
+                        if se not in SEARCH_ENGINES:
+                            raise ValueError("默认搜索引擎不对")
+                        store["default_search_engine"] = se
                     save_store(store)
                 restarted = {"restarted": 0, "errors": []}
                 if route_changed:
@@ -5697,12 +5902,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
 .hero h1{font-size:32px;letter-spacing:1px}.hero p{opacity:.9;margin-top:10px;font-size:15px}
 .wrap{max-width:1320px;margin:-36px auto 60px;padding:0 24px;position:relative;z-index:2}
 .layout{display:flex;gap:16px;align-items:flex-start;margin-top:16px}
-.side{flex:none;width:190px;position:sticky;top:16px;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:18px;padding:12px;box-shadow:0 12px 32px rgba(37,99,235,.10)}
+.side{flex:none;width:238px;position:sticky;top:16px;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid var(--line);border-radius:18px;padding:12px;box-shadow:0 12px 32px rgba(37,99,235,.10)}
 .side h3{font-size:13px;color:var(--muted);margin:2px 6px 8px;letter-spacing:1px}
-.sideitem{display:flex;align-items:center;gap:7px;width:100%;text-align:left;background:none;padding:9px 10px;border-radius:11px;font-size:14px;color:var(--ink)}
+.sideitem{display:flex;align-items:center;gap:5px;width:100%;text-align:left;background:none;padding:9px 8px;border-radius:11px;font-size:14px;color:var(--ink)}
 .sideitem:hover{background:#eef2ff}.sideitem.cur{background:linear-gradient(120deg,var(--blue),var(--purple));color:#fff;font-weight:600}
-.sideitem .gname{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sideitem .gname{flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
 .sideitem .cnt{font-size:12px;opacity:.75;flex:none}.sideitem .run{width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none}
+.sideitem[draggable=true]{cursor:grab}.sideitem.dragging{opacity:.45}.sideitem.dragover{outline:2px dashed var(--blue);outline-offset:-2px}
+.sideitem .mv{flex:none;font-size:10px;line-height:1;padding:3px 1px;border-radius:5px;opacity:.55}
+.sideitem .mv:hover{opacity:1;background:rgba(127,127,127,.22)}
+.side .sorttip{font-size:11px;color:var(--muted);margin:8px 6px 0;line-height:1.5}
 .maincol{flex:1;min-width:0}.maincol .grid{margin-top:0}.maincol .grouphead:first-child{margin-top:2px}
 .foldbtn{padding:7px 12px!important}
 @media (max-width:860px){.layout{flex-direction:column}.side{width:100%;position:static;display:flex;flex-wrap:wrap;gap:6px}.side h3{width:100%}.sideitem{width:auto}}
@@ -5728,6 +5937,11 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:14px 16px 12px;box-shadow:0 4px 16px rgba(20,20,43,.05);transition:.18s;position:relative}
 .card::before{content:"";position:absolute;top:0;left:0;right:0;height:5px;background:var(--c,var(--blue))}
 .card:hover{transform:translateY(-3px);box-shadow:0 14px 30px rgba(37,99,235,.15)}
+.card.dragging{opacity:.45}.card.dragover{outline:2px dashed var(--blue);outline-offset:-2px}
+.card .draghandle{flex:none;cursor:grab;color:#94a3b8;font-size:14px;line-height:1;padding:3px 1px;user-select:none}
+.card .draghandle:hover{color:var(--blue)}
+.card .mv{flex:none;font-size:10px;line-height:1;padding:3px 1px;border-radius:5px;opacity:.55;cursor:pointer;user-select:none}
+.card .mv:hover{opacity:1;background:rgba(127,127,127,.22)}
 .swatches{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}
 .swatches label{margin:0;cursor:pointer}
 .swatches input{position:absolute;opacity:0;width:0}
@@ -5778,7 +5992,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .noderow button{padding:5px 12px;border-radius:9px;background:#fff;border:1px solid var(--line);color:#dc2626}
 .noderow button:hover{border-color:#dc2626}
 .empty{text-align:center;color:var(--muted);padding:70px 0;background:#fff;border:1px dashed var(--line);border-radius:20px;margin-top:20px}
-dialog{border:0;border-radius:20px;padding:0;width:min(560px,94vw);max-height:92dvh;box-shadow:0 24px 60px rgba(20,20,43,.3);overflow:hidden}
+dialog{border:0;border-radius:20px;padding:0;margin:auto;width:min(560px,94vw);max-height:92dvh;box-shadow:0 24px 60px rgba(20,20,43,.3);overflow:hidden}
 dialog[open]{display:flex;flex-direction:column}
 dialog.wide{width:min(800px,94vw)}
 dialog.mid{width:min(640px,94vw)}
@@ -5797,6 +6011,22 @@ dialog::backdrop{background:rgba(20,20,43,.45);backdrop-filter:blur(2px)}
 .checkrow input{width:auto!important;flex:none}
 .inline-row{display:flex;gap:8px}.inline-row input{flex:1;min-width:0}.inline-row button{flex:none;white-space:nowrap}
 .form textarea{resize:vertical;min-height:76px;word-break:break-all}
+#notesText,#notesTextView{line-height:1.7;font-size:15px}
+#notesText{min-height:46dvh}
+.notesStatus{font-size:12.5px;color:var(--muted)}
+.notes-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}
+.notes-tools .tlabel{font-size:13px;color:var(--muted)}
+.notes-tools select{width:auto!important;padding:6px 10px!important;border-radius:10px!important}
+.notes-tools input[type=color]{width:38px!important;height:34px;padding:2px!important;border-radius:10px!important;cursor:pointer}
+.swatch-dot{width:24px;height:24px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1.5px var(--line);padding:0;cursor:pointer;flex:none}
+.swatch-dot:hover{box-shadow:0 0 0 2px var(--blue)}
+#notesView{background:#fff;border:1px solid var(--line);border-radius:20px;padding:20px 24px 24px;margin-top:14px}
+#notesView h2{font-size:20px}
+#notesTextView{width:100%;min-height:62dvh;padding:14px 16px;border:1.5px solid var(--line);border-radius:14px;font:inherit;resize:vertical;word-break:break-all;background:#fff}
+#notesTextView:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
+.viewtabs{display:flex;gap:6px}
+.viewtabs button{padding:8px 16px;border-radius:999px;background:#fff;border:1.5px solid var(--line);color:var(--muted);font-size:14px;white-space:nowrap}
+.viewtabs button.on{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:700}
 .form input:focus,.form textarea:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 4px rgba(37,99,235,.15)}
 .modes{display:flex;gap:8px;margin-top:6px}
 .modes label{flex:1;margin:0;padding:10px;border:1.5px solid var(--line);border-radius:12px;text-align:center;cursor:pointer;font-size:14px;color:var(--ink)}
@@ -5831,10 +6061,29 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <button class="btn-ghost" onclick="document.getElementById('importFile').click()">导入备份</button>
 <button class="btn-ghost" onclick="clearAllCache(this)">清理全部缓存</button>
 <button class="btn-ghost" onclick="openPwPool()">公用密码池</button>
+<span class="viewtabs"><button id="tabEnv" class="on" onclick="showEnvView()">环境</button><button id="tabNotes" onclick="showNotesView()">📝 记事本</button></span>
 <input type="file" id="importFile" accept=".zip" style="display:none" onchange="importBackup(this)">
 <button class="btn" onclick="openForm()">＋ 新建环境</button>
 </div>
-<div class="layout"><aside class="side" id="sidebar"></aside><div class="maincol"><div id="groups"></div></div></div>
+<div class="layout" id="envLayout"><aside class="side" id="sidebar"></aside><div class="maincol"><div id="groups"></div></div></div>
+<section id="notesView" style="display:none">
+<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h2>📝 记事本</h2><span class="hint">随手记,自动保存到本机 data 目录,重启不丢</span><span style="flex:1"></span>
+<button type="button" class="btn-ghost" onclick="openNotes()">弹窗打开(可拖动)</button>
+<button type="button" class="btn-ghost" onclick="showEnvView()">← 回环境列表</button></div>
+<div class="notes-tools"><span class="tlabel">字号</span>
+<select class="notesSizeSel" onchange="setNotesSize(this.value)">
+<option value="13">小 13</option><option value="15">中 15</option><option value="17">大 17</option><option value="20">特大 20</option><option value="24">超大 24</option></select>
+<span class="tlabel">颜色</span>
+<button type="button" class="swatch-dot" style="background:#1c2430" title="墨黑" onclick="setNotesColor('#1c2430')"></button>
+<button type="button" class="swatch-dot" style="background:#2563eb" title="蓝色" onclick="setNotesColor('#2563eb')"></button>
+<button type="button" class="swatch-dot" style="background:#dc2626" title="红色" onclick="setNotesColor('#dc2626')"></button>
+<button type="button" class="swatch-dot" style="background:#16a34a" title="绿色" onclick="setNotesColor('#16a34a')"></button>
+<button type="button" class="swatch-dot" style="background:#9333ea" title="紫色" onclick="setNotesColor('#9333ea')"></button>
+<button type="button" class="swatch-dot" style="background:#d97706" title="橙色" onclick="setNotesColor('#d97706')"></button>
+<input type="color" class="notesColorInput" value="#1c2430" title="自选颜色" oninput="setNotesColor(this.value)">
+<span class="notesStatus"></span></div>
+<textarea id="notesTextView" placeholder="在这里记点什么…" oninput="notesChanged('view')"></textarea>
+</section>
 <div class="empty" id="empty" style="display:none">还没有环境,点「新建环境」创建第一个吧</div>
 </main>
 <footer>IP 隔离靠自备代理或节点(每环境各绑各的) · 同内核共享 TLS 指纹,防关联效果有限,重要账号请谨慎<br>本地运行 127.0.0.1 · 配置、节点链接与登录态都在本机 data/ 目录,不联网上报<br>小葭多账号隔离浏览器 v__XPB_VERSION__ · 升级覆盖前先点工具栏「退出」(或双击 stop_windows.bat),关页面不算退出</footer>
@@ -5943,6 +6192,14 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <label>IP 检测页地址 2</label>
 <input id="s_ip_check_url2" placeholder="https://ipinfo.io/json">
 <p class="hint">每次启动两个检测页两个标签页都打开,互相印证出口 IP;某个地址留空则只开另一个。新旧环境都一样。手动点开某个网站、密码导入页不拦截;卡片「验IP」随时手动验,运行中在窗口新开两个标签。</p>
+<div class="sect">默认搜索引擎</div>
+<label>地址栏搜索用哪个(所有环境统一)</label>
+<select id="s_search_engine">
+<option value="bing">Bing</option>
+<option value="google">Google</option>
+<option value="none">不干预(浏览器默认)</option>
+</select>
+<p class="hint">保存后,每个环境下次启动时自动生效;正在运行的环境不用关,下次打开就是新的。</p>
 <div class="sect">快捷方式</div>
 <button type="button" class="btn-ghost" onclick="installShortcut()">加到开始菜单和桌面</button>
 <p class="hint">点一下把「小葭多账号隔离浏览器」加到开始菜单和桌面,以后不用打开文件夹点 start。也可以双击包里的 install_shortcut.bat。</p>
@@ -6012,11 +6269,170 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <div id="vuProgress"></div>
 <div class="foot"><button type="button" class="btn-ghost" onclick="dlgVaultUnlock.close()">取消</button>
 <button type="button" class="btn" id="btnVaultUnlock" onclick="vaultUnlockGo(this)">解锁并导入</button></div></form></dialog>
+<dialog id="dlgNotes" class="mid"><form class="form" method="dialog">
+<div class="dlg-head"><h2>📝 记事本</h2><p class="hint">随手记,自动保存到本机 data 目录,重启不丢 · 拖标题栏可移动弹窗</p><button type="button" class="dlg-x" title="关闭" onclick="closeNotes()">✕</button></div>
+<label>笔记</label>
+<div class="notes-tools"><span class="tlabel">字号</span>
+<select class="notesSizeSel" onchange="setNotesSize(this.value)">
+<option value="13">小 13</option><option value="15">中 15</option><option value="17">大 17</option><option value="20">特大 20</option><option value="24">超大 24</option></select>
+<span class="tlabel">颜色</span>
+<button type="button" class="swatch-dot" style="background:#1c2430" title="墨黑" onclick="setNotesColor('#1c2430')"></button>
+<button type="button" class="swatch-dot" style="background:#2563eb" title="蓝色" onclick="setNotesColor('#2563eb')"></button>
+<button type="button" class="swatch-dot" style="background:#dc2626" title="红色" onclick="setNotesColor('#dc2626')"></button>
+<button type="button" class="swatch-dot" style="background:#16a34a" title="绿色" onclick="setNotesColor('#16a34a')"></button>
+<button type="button" class="swatch-dot" style="background:#9333ea" title="紫色" onclick="setNotesColor('#9333ea')"></button>
+<button type="button" class="swatch-dot" style="background:#d97706" title="橙色" onclick="setNotesColor('#d97706')"></button>
+<input type="color" class="notesColorInput" value="#1c2430" title="自选颜色" oninput="setNotesColor(this.value)">
+<span class="notesStatus"></span></div>
+<textarea id="notesText" placeholder="在这里记点什么…" oninput="notesChanged('dlg')"></textarea>
+<div class="foot"><span class="notesStatus" style="align-self:center"></span><span style="flex:1"></span>
+<button type="button" class="btn-ghost" onclick="closeNotes()">关闭</button></div></form></dialog>
 <div id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let profiles=[],lastGroups=[],testingIds=new Set(),loadBusy=false;
 let expandedImportIds=new Set();
 let curGroup=null,collapsedGroups=new Set(JSON.parse(localStorage.getItem('xpbCollapsed')||'[]'));
+let groupOrder=[],dragGroupIdx=null;
+function sortGroups(names){
+  const known=groupOrder.filter(g=>names.includes(g));
+  const rest=names.filter(g=>!known.includes(g));
+  // 已排序的在前;新分组(不在顺序表里)按出现顺序排最后,未分组默认最后
+  return known.concat(rest.filter(g=>g)).concat(rest.includes('')?['']:[]);
+}
+async function saveGroupOrder(){
+  try{await api('/api/groups/order',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({order:groupOrder})})}catch(e){toast(e.message)}}
+let notesTimer=null,notesDirty=false,notesSaving=false,notesLoaded=false;
+let notesStyle={size:15,color:'#1c2430'};
+function notesAreas(){return [$('notesText'),$('notesTextView')].filter(Boolean)}
+function setNotesStatus(t){document.querySelectorAll('.notesStatus').forEach(el=>el.textContent=t)}
+function applyNotesStyle(){
+  notesAreas().forEach(a=>{a.style.fontSize=notesStyle.size+'px';a.style.color=notesStyle.color});
+  document.querySelectorAll('.notesSizeSel').forEach(el=>el.value=String(notesStyle.size));
+  document.querySelectorAll('.notesColorInput').forEach(el=>el.value=notesStyle.color)}
+async function loadNotes(){
+  const d=await api('/api/notes');
+  notesAreas().forEach(a=>a.value=d.notes||'');
+  if(d.style)notesStyle={size:d.style.size||15,color:d.style.color||'#1c2430'};
+  applyNotesStyle();notesDirty=false;notesLoaded=true;
+  setNotesStatus('已保存')}
+async function saveNotesStyle(){
+  try{await api('/api/notes',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({style:notesStyle})});
+    setNotesStatus('已保存 '+new Date().toLocaleTimeString());
+  }catch(e){setNotesStatus('保存失败:'+e.message)}}
+function setNotesSize(v){notesStyle.size=parseInt(v,10)||15;applyNotesStyle();saveNotesStyle()}
+function setNotesColor(c){notesStyle.color=c;applyNotesStyle();saveNotesStyle()}
+async function showNotesView(){
+  try{if(!notesLoaded)await loadNotes();
+    $('envLayout').style.display='none';
+    const em=$('empty');if(em)em.style.display='none';
+    $('notesView').style.display='';
+    $('tabEnv').classList.remove('on');$('tabNotes').classList.add('on');
+    $('notesTextView').focus();
+  }catch(e){toast(e.message)}}
+async function showEnvView(){
+  clearTimeout(notesTimer);await saveNotes();
+  $('notesView').style.display='none';
+  $('envLayout').style.display='';
+  $('tabNotes').classList.remove('on');$('tabEnv').classList.add('on');
+  renderProfiles()}
+async function openNotes(){
+  try{if(!notesLoaded)await loadNotes();
+    dlgNotes.showModal();
+    $('notesText').focus();
+  }catch(e){toast(e.message)}}
+function notesChanged(src){
+  const from=src==='view'?$('notesTextView'):$('notesText');
+  notesAreas().forEach(a=>{if(a!==from)a.value=from.value});
+  notesDirty=true;
+  setNotesStatus('未保存…');
+  clearTimeout(notesTimer);
+  notesTimer=setTimeout(saveNotes,600)}
+async function saveNotes(){
+  if(!notesDirty||notesSaving)return;
+  notesSaving=true;
+  const text=$('notesTextView').value;
+  try{await api('/api/notes',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({notes:text})});
+    if($('notesTextView').value===text){
+      notesDirty=false;
+      setNotesStatus('已保存 '+new Date().toLocaleTimeString());
+    }else{notesChanged('view')}
+  }catch(e){setNotesStatus('保存失败:'+e.message)}
+  finally{notesSaving=false}}
+async function closeNotes(){
+  clearTimeout(notesTimer);
+  await saveNotes();
+  dlgNotes.close()}
+function moveGroup(idx,dir){
+  const names=sortGroups([...new Set(profiles.map(p=>p.group||''))]);
+  const j=idx+dir;if(j<0||j>=names.length)return;
+  [names[idx],names[j]]=[names[j],names[idx]];
+  groupOrder=names;renderProfiles();saveGroupOrder()}
+function dragStartGroup(ev,idx){dragGroupIdx=idx;
+  ev.dataTransfer.effectAllowed='move';
+  try{ev.dataTransfer.setData('text/plain',String(idx))}catch(_){}
+  ev.currentTarget.classList.add('dragging')}
+function dragOverGroup(ev,idx){ev.preventDefault();
+  ev.dataTransfer.dropEffect='move';
+  document.querySelectorAll('.sideitem.dragover').forEach(el=>el.classList.remove('dragover'));
+  ev.currentTarget.classList.add('dragover')}
+function dropGroup(ev,idx){ev.preventDefault();
+  document.querySelectorAll('.sideitem.dragover,.sideitem.dragging')
+    .forEach(el=>el.classList.remove('dragover','dragging'));
+  if(dragGroupIdx===null||dragGroupIdx===idx)return;
+  const names=sortGroups([...new Set(profiles.map(p=>p.group||''))]);
+  const [moved]=names.splice(dragGroupIdx,1);
+  names.splice(idx,0,moved);
+  dragGroupIdx=null;groupOrder=names;renderProfiles();saveGroupOrder()}
+let dragProfileId=null;
+async function saveProfileOrder(){
+  try{await api('/api/profiles/order',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({order:profiles.map(p=>p.id)})})}catch(e){toast(e.message)}}
+function applyGroupProfileOrder(group,orderedIds){
+  // 组内新顺序填回该组在 profiles 数组里原来的位置,其他组不动
+  const queue=[...orderedIds];
+  profiles=profiles.map(p=>(p.group||'')===group
+    ?profiles.find(x=>x.id===queue.shift()):p)}
+function moveProfile(id,dir){
+  const p=profiles.find(x=>x.id===id);if(!p)return;
+  const items=profiles.filter(x=>(x.group||'')===(p.group||''));
+  const idx=items.findIndex(x=>x.id===id),j=idx+dir;
+  if(j<0||j>=items.length)return;
+  [items[idx],items[j]]=[items[j],items[idx]];
+  applyGroupProfileOrder(p.group||'',items.map(x=>x.id));
+  renderProfiles();saveProfileOrder()}
+function dragStartProfile(ev,id){dragProfileId=id;
+  ev.dataTransfer.effectAllowed='move';
+  try{ev.dataTransfer.setData('text/plain',id)}catch(_){}
+  const card=ev.currentTarget.closest('.card');
+  if(card)card.classList.add('dragging')}
+function dragOverProfile(ev,id){
+  if(dragProfileId===null||dragProfileId===id)return;
+  const from=profiles.find(x=>x.id===dragProfileId);
+  const to=profiles.find(x=>x.id===id);
+  if(!from||!to||(from.group||'')!==(to.group||''))return;
+  ev.preventDefault();ev.dataTransfer.dropEffect='move';
+  document.querySelectorAll('.card.dragover').forEach(el=>el.classList.remove('dragover'));
+  ev.currentTarget.classList.add('dragover')}
+function dropProfile(ev,id){ev.preventDefault();
+  document.querySelectorAll('.card.dragover,.card.dragging')
+    .forEach(el=>el.classList.remove('dragover','dragging'));
+  if(dragProfileId===null||dragProfileId===id){dragProfileId=null;return}
+  const from=profiles.find(x=>x.id===dragProfileId);
+  const to=profiles.find(x=>x.id===id);
+  dragProfileId=null;
+  if(!from||!to||(from.group||'')!==(to.group||''))return;
+  const items=profiles.filter(x=>(x.group||'')===(from.group||''));
+  const [moved]=items.splice(items.findIndex(x=>x.id===from.id),1);
+  items.splice(items.findIndex(x=>x.id===id),0,moved);
+  applyGroupProfileOrder(from.group||'',items.map(x=>x.id));
+  renderProfiles();saveProfileOrder()}
 function selectGroup(g){curGroup=g;renderProfiles()}
 function toggleGroup(g){collapsedGroups.has(g)?collapsedGroups.delete(g):collapsedGroups.add(g);localStorage.setItem('xpbCollapsed',JSON.stringify([...collapsedGroups]));renderProfiles()}
 function toggleImportedSites(id){expandedImportIds.has(id)?expandedImportIds.delete(id):expandedImportIds.add(id);renderProfiles()}
@@ -6041,6 +6457,7 @@ $('f_colors').innerHTML=PALETTE.map(c=>`<label><input type="radio" name="f_color
 async function load(){
   if(loadBusy)return;loadBusy=true;
   try{const d=await api('/api/profiles');profiles=d.profiles;vaultInfo=d.vault||{exists:false};
+  if(dragGroupIdx===null)groupOrder=Array.isArray(d.group_order)?d.group_order:[];
   $('browserInfo').textContent=d.browser_path?('浏览器:'+(d.browser_label?d.browser_label+' · ':'')+d.browser_path)
     :(d.detected.length?('已探测到:'+d.detected[0].name+' · '+d.detected[0].path):'⚠ 没探测到 Chrome/Edge,请在设置里点「选择…」选浏览器');
   $('browserInfo').title=$('browserInfo').textContent;
@@ -6058,6 +6475,7 @@ async function load(){
     $('s_first_open_ip_check').checked=d.first_open_ip_check!==false;
     $('s_ip_check_url').value=d.ip_check_url??'https://ip.sb';
     $('s_ip_check_url2').value=d.ip_check_url2??'https://ipinfo.io/json';
+    $('s_search_engine').value=d.default_search_engine||'bing';
   }
   $('rulesetInfo').textContent='规则集:'+(d.rulesets||[]).map(r=>r.name
     +(r.available?` ✔(${r.source==='cache'?'已更新':'包内离线版'}`
@@ -6069,10 +6487,10 @@ async function load(){
     $('btnRuleset').disabled=false;$('btnRuleset').textContent='立即更新分流规则集'}
   $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
     :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
-  $('empty').style.display=profiles.length?'none':'block';
-  $('groupList').innerHTML=[...new Set(profiles.map(p=>p.group).filter(Boolean))]
+  $('empty').style.display=(profiles.length||$('notesView').style.display!=='none')?'none':'block';
+  $('groupList').innerHTML=sortGroups([...new Set(profiles.map(p=>p.group).filter(Boolean))])
     .map(g=>`<option value="${esc(g)}">`).join('');
-  renderProfiles();
+  if(dragProfileId===null)renderProfiles();
   }catch(e){/* 后端忙/重启时下轮再刷,不堆积请求 */}
   finally{loadBusy=false}
 }
@@ -6083,9 +6501,13 @@ function renderProfiles(){
     .some(v=>String(v||'').toLowerCase().includes(q)));
   if(!shown.length&&profiles.length){
     $('groups').innerHTML='<div class="empty">没有匹配「'+esc(q)+'」的环境</div>';return}
-  const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}">
-    <h3><span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
-    <span class="pname" title="${esc(p.name)}">${esc(p.name)}</span><span class="grow" style="flex:1"></span><span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
+  const groupCounts={};profiles.forEach(p=>{const g=p.group||'';groupCounts[g]=(groupCounts[g]||0)+1});
+  const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}"
+    ondragover="dragOverProfile(event,'${p.id}')" ondrop="dropProfile(event,'${p.id}')">
+    <h3>${groupCounts[p.group||'']>1?`<span class="draghandle" draggable="true" title="拖拽排序(组内)"
+      ondragstart="dragStartProfile(event,'${p.id}')"
+      ondragend="document.querySelectorAll('.card.dragover,.card.dragging').forEach(el=>el.classList.remove('dragover','dragging'));dragProfileId=null">⠿</span>`:''}<span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
+    <span class="pname" title="${esc(p.name)}">${esc(p.name)}</span><span class="grow" style="flex:1"></span>${groupCounts[p.group||'']>1?`<span class="mv" title="上移(组内)" onclick="moveProfile('${p.id}',-1)">▲</span><span class="mv" title="下移(组内)" onclick="moveProfile('${p.id}',1)">▼</span>`:''}<span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
     ${(()=>{const manual=(p.sites||[]).filter(s=>s.source!=='import');
       const imported=(p.sites||[]).filter(s=>s.source==='import');
       const row=s=>`<div class="siterow">
@@ -6137,15 +6559,20 @@ function renderProfiles(){
       </span></span>
     </div></article>`;
   const allNames=[...new Set(profiles.map(p=>p.group||''))];
-  const allOrdered=allNames.filter(g=>g).concat(allNames.includes('')?['']:[]);
+  const allOrdered=sortGroups(allNames);
   if(curGroup!==null&&!allOrdered.includes(curGroup))curGroup=null;
   $('sidebar').innerHTML='<h3>分组</h3>'
     +`<button class="sideitem ${curGroup===null?'cur':''}" onclick="selectGroup(null)"><span class="gname">全部环境</span>${profiles.some(p=>p.running)?'<span class="run"></span>':''}<span class="cnt">${profiles.length}</span></button>`
     +allOrdered.map((g,gi)=>{const its=profiles.filter(p=>(p.group||'')===g);
-      return `<button class="sideitem ${curGroup===g?'cur':''}" onclick="selectGroup(allGroups[${gi}])" title="${esc(g||'未分组')}"><span class="gname">${esc(g||'未分组')}</span>${its.some(p=>p.running)?'<span class="run"></span>':''}<span class="cnt">${its.length}</span></button>`}).join('');
+      return `<button class="sideitem ${curGroup===g?'cur':''}" draggable="true"
+        ondragstart="dragStartGroup(event,${gi})" ondragover="dragOverGroup(event,${gi})"
+        ondrop="dropGroup(event,${gi})"
+        ondragend="document.querySelectorAll('.sideitem.dragover,.sideitem.dragging').forEach(el=>el.classList.remove('dragover','dragging'));dragGroupIdx=null"
+        onclick="selectGroup(allGroups[${gi}])" title="拖拽排序 · ${esc(g||'未分组')}"><span class="gname">${esc(g||'未分组')}</span>${its.some(p=>p.running)?'<span class="run"></span>':''}<span class="cnt">${its.length}</span><span class="mv" title="上移" onclick="event.stopPropagation();moveGroup(${gi},-1)">▲</span><span class="mv" title="下移" onclick="event.stopPropagation();moveGroup(${gi},1)">▼</span></button>`}).join('')
+    +(allOrdered.length>1?'<div class="sorttip">拖拽分组或点 ▲▼ 自定义排序,自动保存</div>':'');
   window.allGroups=allOrdered;
   const groupNames=[...new Set(shown.map(p=>p.group||''))];
-  let ordered=groupNames.filter(g=>g).concat(groupNames.includes('')?['']:[]);
+  let ordered=sortGroups(groupNames);
   if(curGroup!==null)ordered=ordered.filter(g=>g===curGroup);
   lastGroups=ordered;
   $('groups').innerHTML=ordered.map((g,gi)=>{
@@ -6663,7 +7090,8 @@ async function saveSettings(e){e.preventDefault();
                          custom_proxy_domains:$('s_custom_proxy').value,
                          first_open_ip_check:$('s_first_open_ip_check').checked,
                          ip_check_url:$('s_ip_check_url').value.trim(),
-                         ip_check_url2:$('s_ip_check_url2').value.trim()})});
+                         ip_check_url2:$('s_ip_check_url2').value.trim(),
+                         default_search_engine:$('s_search_engine').value})});
   dlgSettings.close();
   toast('已保存'+(d.restarted?`,${d.restarted} 个运行中环境已切换分流`:'')
     +(d.errors&&d.errors.length?'，有环境切换失败:'+d.errors.join(';'):''));
@@ -6687,7 +7115,7 @@ async function importLinks(e){e.preventDefault();
     load()}catch(err){toast(err.message)}return false}
 function openBulkNodes(){
   const groups=[...new Set(profiles.map(p=>p.group||''))];
-  const ordered=groups.filter(g=>g).concat(groups.includes('')?['']:[]);
+  const ordered=sortGroups(groups);
   $('bnEnvs').innerHTML=profiles.length?ordered.map((g,gi)=>{
     const items=profiles.filter(p=>(p.group||'')===g);
     const head=(ordered.length>1||g)?`<label class="checkrow" style="font-weight:700"><input type="checkbox" class="bnGroup" data-gi="${gi}" checked onchange="bulkGroupToggle(${gi},this.checked)">${esc(g||'未分组')}(${items.length} 个)</label>`:'';
@@ -6763,25 +7191,29 @@ document.addEventListener('keydown',async e=>{
       toast('已启动「'+p.name+'」');setTimeout(load,600)}}
   catch(err){toast(err.message)}});
 // 弹窗拖动:拖标题栏移动,双击回居中;位置夹在窗口内(标题栏始终可见)
-function centerDialog(d){d.style.position='';d.style.left='';d.style.top='';d.style.margin=''}
+// 用 window 级 pointermove/up,不依赖 setPointerCapture(它抛错会中断监听注册,导致拖不动)
+function centerDialog(d){d.style.position='';d.style.left='';d.style.top='';d.style.right='';d.style.bottom='';d.style.margin=''}
 document.querySelectorAll('dialog').forEach(d=>{
   const head=d.querySelector('.dlg-head');if(!head)return;
-  head.addEventListener('dblclick',e=>{if(!e.target.closest('button'))centerDialog(d)});
+  head.addEventListener('dblclick',e=>{if(!e.target.closest('button,select,input'))centerDialog(d)});
   head.addEventListener('pointerdown',e=>{
-    if(e.button!==0||e.target.closest('button'))return;
+    if(e.button!==0||e.target.closest('button,select,input,textarea,a'))return;
     const r=d.getBoundingClientRect();
     d.style.position='fixed';d.style.margin='0';
+    d.style.right='auto';d.style.bottom='auto';
     d.style.left=r.left+'px';d.style.top=r.top+'px';
     const dx=e.clientX-r.left,dy=e.clientY-r.top;
-    head.setPointerCapture(e.pointerId);
     const move=ev=>{
       const w=d.offsetWidth;
       d.style.left=Math.min(Math.max(ev.clientX-dx,-w+140),innerWidth-140)+'px';
       d.style.top=Math.min(Math.max(ev.clientY-dy,0),innerHeight-56)+'px'};
-    const up=()=>{head.removeEventListener('pointermove',move);
-      head.removeEventListener('pointerup',up)};
-    head.addEventListener('pointermove',move);
-    head.addEventListener('pointerup',up);
+    const up=()=>{removeEventListener('pointermove',move);
+      removeEventListener('pointerup',up);
+      removeEventListener('pointercancel',up)};
+    addEventListener('pointermove',move);
+    addEventListener('pointerup',up);
+    addEventListener('pointercancel',up);
+    try{head.setPointerCapture(e.pointerId)}catch(_){}
     e.preventDefault()});
   d.addEventListener('close',()=>centerDialog(d));  // 下次打开回居中
 });
