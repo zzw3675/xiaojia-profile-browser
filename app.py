@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.20"
+VERSION = "0.6.21"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -7291,7 +7291,7 @@ async function showLoginSummary(btn){
     const envRows=rows.slice().sort((a,b)=>((b.sites||[]).length-(a.sites||[]).length)||a.name.localeCompare(b.name,'zh'));
     const envHtml=envRows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${(r.sites||[]).filter(x=>x.source!=='import').map(x=>`${esc(domainOf(x.url))} <span class="hint">${esc(x.account||'')}</span>`).join('<br>')||'<span class="hint">未填</span>'}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">—</span>'}</td></tr>`).join('');
     const dlg=document.createElement('dialog'); dlg.className='dlg';
-    dlg.innerHTML=`<div class="dlg-head"><b>账号看板</b><span class="hint">以你填的网站+账号为准,按域名分类自动排序;Cookie 登录态作补充核对</span></div>
+    dlg.innerHTML=`<div class="dlg-head"><b>账号看板</b><input class="search" placeholder="搜索账号/网址/环境" style="margin-left:12px;flex:1" oninput="const q=this.value.trim().toLowerCase();this.closest('dialog').querySelectorAll('.sumtab tbody tr').forEach(tr=>{tr.style.display=!q||tr.textContent.toLowerCase().includes(q)?'':'none';});"><span class="hint">以你填的网站+账号为准,按域名分类自动排序;Cookie 登录态作补充核对</span></div>
     <div style="max-height:65vh;overflow:auto">
     ${dups.length?`<p style="color:#b91c1c;margin:8px 0">⚠ ${dups.length} 个账号在多个环境重复填了(标红),新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复账号,很好。</p>'}
     <h4 style="margin:10px 0 4px">按网址分类</h4>
