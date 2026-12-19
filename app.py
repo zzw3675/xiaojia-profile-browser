@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.21"
+VERSION = "0.6.22"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -7275,23 +7275,24 @@ async function showLoginSummary(btn){
     const byDomain={}, seen={};
     rows.forEach(r=>(r.sites||[]).filter(x=>x.source!=='import').forEach(x=>{
       const d=domainOf(x.url); if(!d) return;
-      (byDomain[d]=byDomain[d]||[]).push({env:r.name,account:x.account||'—'});
-      const key=d+'|'+(x.account||'').toLowerCase();
-      (seen[key]=seen[key]||[]).push(r.name);
+      const acct=(x.account||'').trim();
+      (byDomain[d]=byDomain[d]||[]).push({env:r.name,account:acct||'—'});
+      if(acct){ const key=d+'|'+acct.toLowerCase();
+        (seen[key]=seen[key]||[]).push(r.name); }
     }));
     const dups=Object.entries(seen).filter(([k,v])=>new Set(v).size>1);
     const domains=Object.keys(byDomain).sort((a,b)=>byDomain[b].length-byDomain[a].length||a.localeCompare(b));
     const domHtml=domains.map(d=>{
-      const list=byDomain[d].slice().sort((a,b)=>a.account.localeCompare(b.account)||a.env.localeCompare(b.env,'zh'));
-      return `<tr><td><span class="chip">${esc(d)}</span> <span class="hint">${list.length} 个</span></td><td>${list.map(x=>{
+      const list=byDomain[d].slice().sort((a,b)=>a.account.localeCompare(b.account,'zh',{numeric:true})||a.env.localeCompare(b.env,'zh',{numeric:true}));
+      return `<tr data-domain="${esc(d)}"><td><span class="chip">${esc(d)}</span> <span class="hint">${list.length} 个</span></td><td>${list.map(x=>{
         const isDup=dups.some(([k])=>k===d+'|'+x.account.toLowerCase());
-        return `<span style="${isDup?'color:#b91c1c;font-weight:600':''}">${esc(x.account)}</span> <span class="hint">@${esc(x.env)}</span>`;
-      }).join('<br>')}</td></tr>`;
+        return `<div class="acct-line" data-search="${esc((d+' '+x.account+' '+x.env).toLowerCase())}"><span style="${isDup?'color:#b91c1c;font-weight:600':''}">${esc(x.account)}</span> <span class="hint">@${esc(x.env)}</span></div>`;
+      }).join('')}</td></tr>`;
     }).join('');
     const envRows=rows.slice().sort((a,b)=>((b.sites||[]).length-(a.sites||[]).length)||a.name.localeCompare(b.name,'zh'));
-    const envHtml=envRows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${(r.sites||[]).filter(x=>x.source!=='import').map(x=>`${esc(domainOf(x.url))} <span class="hint">${esc(x.account||'')}</span>`).join('<br>')||'<span class="hint">未填</span>'}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">—</span>'}</td></tr>`).join('');
+    const envHtml=envRows.map(r=>`<tr data-env="${esc((r.name+' '+(r.group||'')+' '+r.logged_in.join(' ')).toLowerCase())}"><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${(r.sites||[]).filter(x=>x.source!=='import').map(x=>`<div class="acct-line" data-search="${esc((domainOf(x.url)+' '+(x.account||'').trim()+' '+r.name).toLowerCase())}">${esc(domainOf(x.url))} <span class="hint">${esc((x.account||'').trim())}</span></div>`).join('')||'<span class="hint">未填</span>'}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">—</span>'}</td></tr>`).join('');
     const dlg=document.createElement('dialog'); dlg.className='dlg';
-    dlg.innerHTML=`<div class="dlg-head"><b>账号看板</b><input class="search" placeholder="搜索账号/网址/环境" style="margin-left:12px;flex:1" oninput="const q=this.value.trim().toLowerCase();this.closest('dialog').querySelectorAll('.sumtab tbody tr').forEach(tr=>{tr.style.display=!q||tr.textContent.toLowerCase().includes(q)?'':'none';});"><span class="hint">以你填的网站+账号为准,按域名分类自动排序;Cookie 登录态作补充核对</span></div>
+    dlg.innerHTML=`<div class="dlg-head"><b>账号看板</b><input class="search" placeholder="搜索账号/网址/环境" style="margin-left:12px;flex:1" oninput="const q=this.value.trim().toLowerCase();const dlg=this.closest('dialog');dlg.querySelectorAll('.sumtab tbody tr').forEach(tr=>{const whole=!q||(tr.dataset.domain||tr.dataset.env||'').includes(q);let any=false;tr.querySelectorAll('.acct-line').forEach(el=>{const hit=whole||el.dataset.search.includes(q);el.style.display=hit?'':'none';if(hit)any=true;});tr.style.display=(whole||any)?'':'none';});"><span class="hint">以你填的网站+账号为准,按域名分类自动排序;Cookie 登录态作补充核对</span></div>
     <div style="max-height:65vh;overflow:auto">
     ${dups.length?`<p style="color:#b91c1c;margin:8px 0">⚠ ${dups.length} 个账号在多个环境重复填了(标红),新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复账号,很好。</p>'}
     <h4 style="margin:10px 0 4px">按网址分类</h4>
