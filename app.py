@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.15"
+VERSION = "0.6.16"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -1244,6 +1244,13 @@ def parse_node_link(link):
         node.update(server=server, port=port, method=method, password=password)
         return node
 
+    if protocol == "hysteria2":
+        # Throne 等客户端导出的是 host:20000-50000 这种端口段写法,
+        # urlparse 会把端口段判非法;先摘出来转成 mport 参数。
+        mrange = re.match(r"^(.*@[^:/]+):(\d+)-(\d+)$", rest)
+        if mrange:
+            rest = f"{mrange.group(1)}:{mrange.group(2)}"
+            params.setdefault("mport", f"{mrange.group(2)}-{mrange.group(3)}")
     u = urlparse("//" + rest)
     if not u.hostname:
         raise ValueError("节点链接缺服务器地址")
@@ -1637,6 +1644,9 @@ def build_singbox_config(node, local_port, route_mode="global",
         if p.get("mport"):  # 端口跳跃:20000-30000 -> server_ports
             out["server_ports"] = [p["mport"].replace("-", ":")]
             out.pop("server_port", None)
+            hop = p.get("hop-interval") or p.get("hop_interval")
+            if hop:
+                out["hop_interval"] = hop if str(hop).endswith("s") else f"{hop}s"
     if proto in ("vless", "trojan"):
         transport = _singbox_transport(node)
         if transport:
