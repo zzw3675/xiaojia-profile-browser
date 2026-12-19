@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.17"
+VERSION = "0.6.18"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -4868,6 +4868,64 @@ def cache_info_all(store):
     return {"ok": True, "total": total, "cache": cache, "items": items}
 
 
+
+# ---------------------------------------------------------------- 登录账号总结(v0.6.18)
+LOGIN_SERVICES = [
+    ("Hark", ("hark.com",), ("__Secure-next-auth.session-token", "next-auth.session-token")),
+    ("Google", ("google.com",), ("SID", "__Secure-1PSID")),
+    ("GitHub", ("github.com",), ("user_session",)),
+    ("抖音", ("douyin.com",), ("sessionid", "sessionid_ss")),
+    ("快手", ("kuaishou.com",), ("userId", "kuaishou.server.web_st")),
+    ("视频号/微信", ("channels.weixin.qq.com", "mp.weixin.qq.com"), ("sessionid", "slave_sid", "data_ticket")),
+    ("Outlook/Hotmail", ("live.com", "outlook.com", "microsoftonline.com"), ("ESTSAUTH", "MSPAuth")),
+    ("Cloudflare", ("cloudflare.com",), ("cf_clearance", "CF_Access_Token", "vses2")),
+    ("Bilibili", ("bilibili.com",), ("SESSDATA",)),
+    ("小红书", ("xiaohongshu.com",), ("web_session",)),
+    ("X/Twitter", ("x.com", "twitter.com"), ("auth_token",)),
+    ("Discord", ("discord.com",), ("__dcfduid",)),
+    ("YouTube", ("youtube.com",), ("SID", "__Secure-1PSID")),
+    ("飞书/Lark", ("feishu.cn", "larksuite.com"), ("session", "sl_session")),
+]
+
+def login_summary():
+    """扫每个环境 Cookies 库(只读 host+name,不读值),判断常见服务登录态。"""
+    import sqlite3
+    import tempfile
+    store = load_store()
+    rows = []
+    for prof in store["profiles"]:
+        cookies = {}
+        for rel in ("Default/Network/Cookies", "Default/Cookies"):
+            db = PROFILES_ROOT / prof["id"] / rel
+            if not db.exists():
+                continue
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(suffix=".db")
+                os.close(fd)
+                shutil.copyfile(db, tmp)
+                con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+                for host, name in con.execute("SELECT host_key, name FROM cookies"):
+                    cookies.setdefault(host.lstrip("."), set()).add(name)
+                con.close()
+            except Exception:
+                pass
+            finally:
+                if tmp:
+                    try: os.unlink(tmp)
+                    except OSError: pass
+            break
+        logged = []
+        for label, domains, names in LOGIN_SERVICES:
+            for host, cname in cookies.items():
+                if any(host == d or host.endswith("." + d) for d in domains) and cname & set(names):
+                    logged.append(label)
+                    break
+        rows.append({"id": prof["id"], "name": prof.get("name", ""),
+                     "group": prof.get("group", ""), "account": prof.get("account", ""),
+                     "running": is_running(prof["id"]), "logged_in": logged})
+    return rows
+
 # ---------------------------------------------------------------- 定时刷新订阅(v0.5.0)
 
 def subscription_refresh_due(profile, now=None):
@@ -5467,6 +5525,8 @@ class Handler(BaseHTTPRequestHandler):
                              "ruleset_last": _ruleset_last,
                              "vault": vault_status(),
                              "detected": [{"name": n, "path": p} for n, p in detect_browsers()]})
+        elif path == "/api/login-summary":
+            self._send_json({"rows": login_summary()})
         elif path == "/api/notes":
             with _lock:
                 store = load_store()
@@ -6087,12 +6147,14 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 .actions button{padding:7px 10px;font-size:13.5px}
 .siterow-form{flex-wrap:wrap}.siterow-form input{flex:1 1 42%}
 }
+.sumtab{width:100%;border-collapse:collapse;font-size:13.5px}.sumtab th,.sumtab td{text-align:left;padding:7px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top}.chip{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:1px 9px;margin:1px 0;font-size:12.5px}
 </style></head><body>
 <header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span style="font-size:16px;opacity:.85">v__XPB_VERSION__</span></h1>
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 密码池主密码+动态码加密 · 不联网上报</p></div></header>
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
 <input class="search" id="searchBox" placeholder="搜索环境(名称/分组/账号/备注)" oninput="renderProfiles()">
+<button class="btn-ghost" onclick="showLoginSummary(this)">登录总结</button>
 <button class="btn-ghost" onclick="tileWindows(this)">窗口平铺</button>
 <button class="btn-ghost" onclick="openSettings()">设置</button>
 <button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
@@ -7199,6 +7261,22 @@ async function copyAccount(id){const p=profiles.find(x=>x.id===id);if(!p||!p.acc
   catch(e){const t=document.createElement('textarea');t.value=p.account;
     document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();
     toast('账号已复制')}}
+
+async function showLoginSummary(btn){
+  btn.disabled=true; const old=btn.textContent; btn.textContent='扫描中…';
+  try{
+    const j=await api('/api/login-summary');
+    const rows=j.rows||[];
+    const html=rows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${esc(r.account||'—')}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">未检测到登录</span>'}</td></tr>`).join('');
+    const dlg=document.createElement('dialog'); dlg.className='dlg';
+    dlg.innerHTML=`<div class="dlg-head"><b>登录账号总结</b><span class="hint">按各环境 Cookie 登录态判断,不读 Cookie 值</span></div>
+    <div style="max-height:60vh;overflow:auto"><table class="sumtab"><thead><tr><th>环境</th><th>账号备注</th><th>已登录</th></tr></thead><tbody>${html||'<tr><td colspan="3">暂无环境</td></tr>'}</tbody></table></div>
+    <div class="dlg-foot"><button class="btn-ghost" onclick="this.closest('dialog').close()">关闭</button></div>`;
+    document.body.appendChild(dlg); dlg.showModal();
+    dlg.addEventListener('close',()=>dlg.remove());
+  }catch(e){ alert('登录总结失败:'+e.message); }
+  btn.disabled=false; btn.textContent=old;
+}
 async function shutdownApp(){
   if(!confirm('彻底退出?所有环境窗口、节点核心和管理器都会关闭。\n(升级覆盖新版前请先退出,关页面不算退出)'))return;
   const page=(title,body)=>{document.body.innerHTML='<div style="max-width:560px;margin:18vh auto;padding:40px 32px;background:#fff;border:1px solid #e5e7eb;border-radius:20px;text-align:center;font-family:Microsoft YaHei,PingFang SC,system-ui,sans-serif"><h1 style="font-size:24px;margin-bottom:14px">'+title+'</h1><p style="color:#6b7280;line-height:1.9">'+body+'</p></div>'};
