@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.19"
+VERSION = "0.6.20"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -4923,7 +4923,10 @@ def login_summary():
                     break
         rows.append({"id": prof["id"], "name": prof.get("name", ""),
                      "group": prof.get("group", ""), "account": prof.get("account", ""),
-                     "running": is_running(prof["id"]), "logged_in": logged})
+                     "running": is_running(prof["id"]), "logged_in": logged,
+                     "sites": [{"url": x.get("url", ""), "account": x.get("account", ""),
+                                "source": x.get("source", "manual")}
+                               for x in prof.get("sites", [])]})
     return rows
 
 # ---------------------------------------------------------------- 定时刷新订阅(v0.5.0)
@@ -6154,7 +6157,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
 <input class="search" id="searchBox" placeholder="搜索环境(名称/分组/账号/备注)" oninput="renderProfiles()">
-<button class="btn-ghost" onclick="showLoginSummary(this)">登录总结</button>
+<button class="btn-ghost" onclick="showLoginSummary(this)">账号看板</button>
 <button class="btn-ghost" onclick="tileWindows(this)">窗口平铺</button>
 <button class="btn-ghost" onclick="openSettings()">设置</button>
 <button class="btn-ghost" onclick="dlgImport.showModal()">批量导入节点</button>
@@ -7266,30 +7269,40 @@ async function showLoginSummary(btn){
   btn.disabled=true; const old=btn.textContent; btn.textContent='扫描中…';
   try{
     const j=await api('/api/login-summary');
-    const rows=(j.rows||[]).slice().sort((a,b)=>(b.logged_in.length-a.logged_in.length)||a.name.localeCompare(b.name,'zh'));
-    const byService={};
-    rows.forEach(r=>r.logged_in.forEach(svc=>{(byService[svc]=byService[svc]||[]).push(r);}));
-    const services=Object.keys(byService).sort((a,b)=>byService[b].length-byService[a].length||a.localeCompare(b,'zh'));
-    const dup=services.filter(svc=>byService[svc].length>1);
-    const svcHtml=services.map(svc=>{
-      const list=byService[svc].slice().sort((a,b)=>a.name.localeCompare(b.name,'zh'));
-      const warn=list.length>1?' <span style="color:#b91c1c;font-weight:600">⚠ '+list.length+' 个环境重复登录</span>':'';
-      return `<tr><td><span class="chip">${esc(svc)}</span>${warn}</td><td>${list.map(r=>esc(r.name)+(r.account?` <span class="hint">(${esc(r.account)})</span>`:'')).join('、')}</td></tr>`;
+    const rows=j.rows||[];
+    const domainOf=u=>{try{return new URL(u.includes('://')?u:'https://'+u).hostname.replace(/^www\./,'');}catch(e){return (u||'').split('/')[0];}};
+    // 以你手动填的网站+账号为主,按域名分类;同一域名+同一账号出现在多个环境=重复,标红
+    const byDomain={}, seen={};
+    rows.forEach(r=>(r.sites||[]).filter(x=>x.source!=='import').forEach(x=>{
+      const d=domainOf(x.url); if(!d) return;
+      (byDomain[d]=byDomain[d]||[]).push({env:r.name,account:x.account||'—'});
+      const key=d+'|'+(x.account||'').toLowerCase();
+      (seen[key]=seen[key]||[]).push(r.name);
+    }));
+    const dups=Object.entries(seen).filter(([k,v])=>new Set(v).size>1);
+    const domains=Object.keys(byDomain).sort((a,b)=>byDomain[b].length-byDomain[a].length||a.localeCompare(b));
+    const domHtml=domains.map(d=>{
+      const list=byDomain[d].slice().sort((a,b)=>a.account.localeCompare(b.account)||a.env.localeCompare(b.env,'zh'));
+      return `<tr><td><span class="chip">${esc(d)}</span> <span class="hint">${list.length} 个</span></td><td>${list.map(x=>{
+        const isDup=dups.some(([k])=>k===d+'|'+x.account.toLowerCase());
+        return `<span style="${isDup?'color:#b91c1c;font-weight:600':''}">${esc(x.account)}</span> <span class="hint">@${esc(x.env)}</span>`;
+      }).join('<br>')}</td></tr>`;
     }).join('');
-    const envHtml=rows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${esc(r.account||'—')}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">未检测到登录</span>'}</td></tr>`).join('');
+    const envRows=rows.slice().sort((a,b)=>((b.sites||[]).length-(a.sites||[]).length)||a.name.localeCompare(b.name,'zh'));
+    const envHtml=envRows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${(r.sites||[]).filter(x=>x.source!=='import').map(x=>`${esc(domainOf(x.url))} <span class="hint">${esc(x.account||'')}</span>`).join('<br>')||'<span class="hint">未填</span>'}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">—</span>'}</td></tr>`).join('');
     const dlg=document.createElement('dialog'); dlg.className='dlg';
-    dlg.innerHTML=`<div class="dlg-head"><b>登录账号总结</b><span class="hint">按网址类型分类 · 自动排序 · 重复登录标红,防止同一账号多加环境</span></div>
+    dlg.innerHTML=`<div class="dlg-head"><b>账号看板</b><span class="hint">以你填的网站+账号为准,按域名分类自动排序;Cookie 登录态作补充核对</span></div>
     <div style="max-height:65vh;overflow:auto">
-    ${dup.length?`<p style="color:#b91c1c;margin:8px 0">⚠ 有 ${dup.length} 类服务在多个环境重复登录:${dup.map(esc).join('、')}。新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复登录,很好。</p>'}
-    <h4 style="margin:10px 0 4px">按网址类型</h4>
-    <table class="sumtab"><thead><tr><th>服务</th><th>已登录的环境(自动排序)</th></tr></thead><tbody>${svcHtml||'<tr><td colspan="2">暂无登录</td></tr>'}</tbody></table>
-    <h4 style="margin:14px 0 4px">按环境(登录多的排前面)</h4>
-    <table class="sumtab"><thead><tr><th>环境</th><th>账号备注</th><th>已登录</th></tr></thead><tbody>${envHtml||'<tr><td colspan="3">暂无环境</td></tr>'}</tbody></table>
+    ${dups.length?`<p style="color:#b91c1c;margin:8px 0">⚠ ${dups.length} 个账号在多个环境重复填了(标红),新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复账号,很好。</p>'}
+    <h4 style="margin:10px 0 4px">按网址分类</h4>
+    <table class="sumtab"><thead><tr><th>网址</th><th>账号 @ 环境</th></tr></thead><tbody>${domHtml||'<tr><td colspan="2">还没填任何网站账号</td></tr>'}</tbody></table>
+    <h4 style="margin:14px 0 4px">按环境</h4>
+    <table class="sumtab"><thead><tr><th>环境</th><th>已填账号</th><th>Cookie 登录态</th></tr></thead><tbody>${envHtml}</tbody></table>
     </div>
     <div class="dlg-foot"><button class="btn-ghost" onclick="this.closest('dialog').close()">关闭</button></div>`;
     document.body.appendChild(dlg); dlg.showModal();
     dlg.addEventListener('close',()=>dlg.remove());
-  }catch(e){ alert('登录总结失败:'+e.message); }
+  }catch(e){ alert('账号看板失败:'+e.message); }
   btn.disabled=false; btn.textContent=old;
 }
 async function shutdownApp(){
