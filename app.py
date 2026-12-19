@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.18"
+VERSION = "0.6.19"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -7266,11 +7266,26 @@ async function showLoginSummary(btn){
   btn.disabled=true; const old=btn.textContent; btn.textContent='扫描中…';
   try{
     const j=await api('/api/login-summary');
-    const rows=j.rows||[];
-    const html=rows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${esc(r.account||'—')}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">未检测到登录</span>'}</td></tr>`).join('');
+    const rows=(j.rows||[]).slice().sort((a,b)=>(b.logged_in.length-a.logged_in.length)||a.name.localeCompare(b.name,'zh'));
+    const byService={};
+    rows.forEach(r=>r.logged_in.forEach(svc=>{(byService[svc]=byService[svc]||[]).push(r);}));
+    const services=Object.keys(byService).sort((a,b)=>byService[b].length-byService[a].length||a.localeCompare(b,'zh'));
+    const dup=services.filter(svc=>byService[svc].length>1);
+    const svcHtml=services.map(svc=>{
+      const list=byService[svc].slice().sort((a,b)=>a.name.localeCompare(b.name,'zh'));
+      const warn=list.length>1?' <span style="color:#b91c1c;font-weight:600">⚠ '+list.length+' 个环境重复登录</span>':'';
+      return `<tr><td><span class="chip">${esc(svc)}</span>${warn}</td><td>${list.map(r=>esc(r.name)+(r.account?` <span class="hint">(${esc(r.account)})</span>`:'')).join('、')}</td></tr>`;
+    }).join('');
+    const envHtml=rows.map(r=>`<tr><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${esc(r.account||'—')}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">未检测到登录</span>'}</td></tr>`).join('');
     const dlg=document.createElement('dialog'); dlg.className='dlg';
-    dlg.innerHTML=`<div class="dlg-head"><b>登录账号总结</b><span class="hint">按各环境 Cookie 登录态判断,不读 Cookie 值</span></div>
-    <div style="max-height:60vh;overflow:auto"><table class="sumtab"><thead><tr><th>环境</th><th>账号备注</th><th>已登录</th></tr></thead><tbody>${html||'<tr><td colspan="3">暂无环境</td></tr>'}</tbody></table></div>
+    dlg.innerHTML=`<div class="dlg-head"><b>登录账号总结</b><span class="hint">按网址类型分类 · 自动排序 · 重复登录标红,防止同一账号多加环境</span></div>
+    <div style="max-height:65vh;overflow:auto">
+    ${dup.length?`<p style="color:#b91c1c;margin:8px 0">⚠ 有 ${dup.length} 类服务在多个环境重复登录:${dup.map(esc).join('、')}。新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复登录,很好。</p>'}
+    <h4 style="margin:10px 0 4px">按网址类型</h4>
+    <table class="sumtab"><thead><tr><th>服务</th><th>已登录的环境(自动排序)</th></tr></thead><tbody>${svcHtml||'<tr><td colspan="2">暂无登录</td></tr>'}</tbody></table>
+    <h4 style="margin:14px 0 4px">按环境(登录多的排前面)</h4>
+    <table class="sumtab"><thead><tr><th>环境</th><th>账号备注</th><th>已登录</th></tr></thead><tbody>${envHtml||'<tr><td colspan="3">暂无环境</td></tr>'}</tbody></table>
+    </div>
     <div class="dlg-foot"><button class="btn-ghost" onclick="this.closest('dialog').close()">关闭</button></div>`;
     document.body.appendChild(dlg); dlg.showModal();
     dlg.addEventListener('close',()=>dlg.remove());
