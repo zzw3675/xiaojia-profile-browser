@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.16"
+VERSION = "0.6.17"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -1178,7 +1178,7 @@ def install_shortcut():
 
 
 # ---------------------------------------------------------------- 节点链接解析
-SUPPORTED_SCHEMES = {"vless", "trojan", "ss", "hysteria2", "hy2"}
+SUPPORTED_SCHEMES = {"vless", "trojan", "ss", "hysteria2", "hy2", "wg", "wireguard"}
 
 
 def _b64decode_text(s):
@@ -1200,9 +1200,9 @@ def parse_node_link(link):
     link = (link or "").strip()
     m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://", link)
     if not m or m.group(1).lower() not in SUPPORTED_SCHEMES:
-        raise ValueError("不支持的节点链接,只支持 vless:// trojan:// ss:// hysteria2://")
+        raise ValueError("不支持的节点链接,只支持 vless:// trojan:// ss:// hysteria2:// wg://")
     scheme = m.group(1).lower()
-    protocol = "hysteria2" if scheme == "hy2" else scheme
+    protocol = {"hy2": "hysteria2", "wg": "wireguard"}.get(scheme, scheme)
     rest = link[m.end():]
     name = ""
     if "#" in rest:
@@ -1277,11 +1277,19 @@ def parse_node_link(link):
         if not cred:
             raise ValueError("hysteria2 链接缺认证密码")
         node["password"] = cred
+    elif protocol == "wireguard":
+        if not username:
+            raise ValueError("wg 链接缺私钥")
+        if not (params.get("publickey") or params.get("public-key")):
+            raise ValueError("wg 链接缺 publickey(服务器公钥)")
+        if not params.get("address"):
+            raise ValueError("wg 链接缺 address(隧道内地址)")
+        node["password"] = username  # 私钥
     return node
 
 
 # ---------------------------------------------------------------- 订阅解析
-_LINK_RE = re.compile(r"^(vless|trojan|ss|hysteria2|hy2)://\S+$", re.I)
+_LINK_RE = re.compile(r"^(vless|trojan|ss|hysteria2|hy2|wg|wireguard)://\S+$", re.I)
 
 
 def _links_from_text(text):
@@ -1709,6 +1717,28 @@ def build_singbox_config(node, local_port, route_mode="global",
         "outbounds": [out, {"type": "direct", "tag": "direct"}],
         "route": route,
     }
+    if proto == "wireguard":
+        # sing-box 1.13+ WireGuard 是 endpoint 不是 outbound,tag 仍叫 proxy
+        peer = {"address": node["server"], "port": node["port"],
+                "public_key": p.get("publickey") or p.get("public-key"),
+                "allowed_ips": ["0.0.0.0/0", "::/0"]}
+        if p.get("presharedkey") or p.get("pre-shared-key"):
+            peer["pre_shared_key"] = p.get("presharedkey") or p.get("pre-shared-key")
+        if p.get("reserved"):
+            try:
+                peer["reserved"] = [int(x) for x in p["reserved"].split(",")]
+            except ValueError:
+                pass
+        endpoint = {"type": "wireguard", "tag": "proxy",
+                    "address": [a.strip() for a in p["address"].split(",") if a.strip()],
+                    "private_key": node["password"], "peers": [peer]}
+        if p.get("mtu"):
+            try:
+                endpoint["mtu"] = int(p["mtu"])
+            except ValueError:
+                pass
+        config["endpoints"] = [endpoint]
+        config["outbounds"] = [{"type": "direct", "tag": "direct"}]
     if bypass or custom_direct or custom_proxy:
         # DNS 分流:国内/自定义直连域名用国内 DNS 直连解析(快且不绕节点),
         # 其余经节点用 8.8.8.8 解析(防污染、防真实 IP 泄漏到国内 DNS)
@@ -1743,8 +1773,8 @@ def build_xray_config(node, local_port, route_mode="global",
                       custom_direct=(), custom_proxy=(), xray_geo=False):
     p, tls = node["params"], _tls_params(node)
     proto = node["protocol"]
-    if proto == "hysteria2":
-        raise ValueError("xray 不支持 hysteria2,请改用 sing-box 核心")
+    if proto in ("hysteria2", "wireguard"):
+        raise ValueError(f"xray 不支持 {proto},请改用 sing-box 核心")
     if proto == "vless":
         user = {"id": node["uuid"], "encryption": "none"}
         if p.get("flow"):
