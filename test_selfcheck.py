@@ -1111,6 +1111,24 @@ def unit_tests():
         for x, y, w, h in rects:
             assert 0 <= x and 0 <= y and x + w <= 1920 and y + h <= 1040
     assert app.tile_rects(0, (0, 0, 100, 100)) == []
+    # v0.7.0-beta:一键切换——目标聚焦、其他运行中窗口最小化(打桩验证)
+    _store = {"profiles": [{"id": "p1", "name": "甲"},
+                           {"id": "p2", "name": "乙"},
+                           {"id": "p3", "name": "丙"}]}
+    _minimized = []
+    _orig = (app.is_running, app._find_profile_window,
+             app._minimize_window, app.focus_profile_window)
+    app.is_running = lambda pid: pid in ("p1", "p2")
+    app._find_profile_window = lambda p, windows=None: "hw-" + p["id"]
+    app._minimize_window = lambda h: _minimized.append(h) or True
+    app.focus_profile_window = lambda p: True
+    try:
+        _sw = app.switch_profile_window(_store, _store["profiles"][0])
+    finally:
+        (app.is_running, app._find_profile_window,
+         app._minimize_window, app.focus_profile_window) = _orig
+    assert _sw["focused"] and _sw["minimized"] == ["乙"], _sw
+    assert _minimized == ["hw-p2"], _minimized
     assert app.format_bytes(512) == "512B" and app.format_bytes(1536) == "1.5KB"
     assert app.format_bytes(5 * 1024 ** 3) == "5.0GB"
     # 流量统计:本地 SOCKS 中继转发并计数(假上游 SOCKS -> 本地 HTTP)
@@ -1870,13 +1888,14 @@ def main():
         assert tile["ok"] and tile["tiled"] == [], tile
         foc = call("POST", f"/api/profiles/{a1['id']}/focus")
         assert foc["ok"] and foc["focused"] is False, foc
+        # v0.7.0-beta:切换接口存在性由单测覆盖(集成里启动真浏览器不可控)
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.6.15"
+        assert call("GET", "/api/health")["version"] == "0.7.0-beta"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.6.15" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.7.0-beta" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",

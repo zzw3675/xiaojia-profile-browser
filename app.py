@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.6.22"
+VERSION = "0.7.0-beta"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -5298,6 +5298,59 @@ def tile_windows(store):
                        (f",{len(missed)} 个没找到(先打开任意网页)" if missed else "")}
 
 
+def _minimize_window(hwnd):
+    """最小化一个环境窗口。Windows SW_MINIMIZE / Linux wmctrl hidden。"""
+    if sys.platform.startswith("win"):
+        return bool(ctypes.windll.user32.ShowWindow(hwnd, 6))
+    if shutil.which("wmctrl"):
+        subprocess.run(["wmctrl", "-i", "-r", str(hwnd),
+                        "-b", "add,hidden"], timeout=3)
+        return True
+    return False
+
+
+def switch_profile_window(store, profile):
+    """一键切换:目标环境窗口拉到前台,其他运行中环境窗口最小化。
+
+    未运行则先启动,后台等窗口出现后再聚焦+最小化其他。
+    返回 {focused, minimized:[名], launched, message}。macOS 无窗口
+    调度能力时优雅降级:只启动/提示,不报错。
+    """
+    others = [p for p in store["profiles"]
+              if p["id"] != profile["id"] and is_running(p["id"])]
+    if not is_running(profile["id"]):
+        launch_profile(store, profile)
+        def _later():
+            for _ in range(20):
+                time.sleep(0.5)
+                if focus_profile_window(profile):
+                    break
+            for p in others:
+                hwnd = _find_profile_window(p)
+                if hwnd:
+                    _minimize_window(hwnd)
+        threading.Thread(target=_later, daemon=True).start()
+        return {"focused": False, "launched": True,
+                "minimized": [p["name"] for p in others],
+                "message": f"已启动「{profile['name']}」,其他窗口将最小化"}
+    windows = _win_list_windows() if sys.platform.startswith("win") else None
+    minimized = []
+    for p in others:
+        hwnd = _find_profile_window(p, windows)
+        if hwnd and _minimize_window(hwnd):
+            minimized.append(p["name"])
+    focused = focus_profile_window(profile)
+    if sys.platform == "darwin":
+        msg = f"「{profile['name']}」已在运行(macOS 不支持窗口调度,请手动切换)"
+    elif focused:
+        msg = f"已切到「{profile['name']}」" + (
+            f",最小化了 {len(minimized)} 个其他窗口" if minimized else "")
+    else:
+        msg = f"「{profile['name']}」已在运行(窗口还没找到,先打开任意网页)"
+    return {"focused": focused, "launched": False,
+            "minimized": minimized, "message": msg}
+
+
 def focus_profile_window(profile):
     """把环境窗口带到前台(快捷键在已运行时用)。成功返回 True。"""
     hwnd = _find_profile_window(profile)
@@ -5846,7 +5899,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "route_changed": route_changed,
                                  **restarted})
             else:
-                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|open-site|check-ip|open-password-import|import-password-sites|cache-info|clear-cache)$", path)
+                m = re.match(r"^/api/profiles/([\w-]+)/(launch|stop|switch-node|test-node|clone|refresh-subscription|focus|switch|open-site|check-ip|open-password-import|import-password-sites|cache-info|clear-cache)$", path)
                 if not m:
                     return self._send_json({"error": "not found"}, 404)
                 pid, action = m.group(1), m.group(2)
@@ -5884,6 +5937,9 @@ class Handler(BaseHTTPRequestHandler):
                                      "skipped": skipped,
                                      "profile": public_profile(
                                          profile, running=is_running(pid))})
+                elif action == "switch":
+                    self._send_json({"ok": True,
+                                     **switch_profile_window(store, profile)})
                 elif action == "focus":
                     self._send_json({"ok": True,
                                      "focused": focus_profile_window(profile)})
@@ -6151,12 +6207,53 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 .siterow-form{flex-wrap:wrap}.siterow-form input{flex:1 1 42%}
 }
 .sumtab{width:100%;border-collapse:collapse;font-size:13.5px}.sumtab th,.sumtab td{text-align:left;padding:7px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top}.chip{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:1px 9px;margin:1px 0;font-size:12.5px}
+
+/* v0.7.0-beta 管理台视觉升级(试用版) */
+body{background:linear-gradient(180deg,#eef2ff 0,#f5f7ff 320px,#f8faff 100%)}
+.hero{padding:34px 24px 58px}
+.hero h1{font-size:30px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.verchip{font-size:13px;background:rgba(255,255,255,.22);border:1px solid rgba(255,255,255,.55);padding:3px 12px;border-radius:999px;font-weight:600;letter-spacing:.5px}
+.hero .stats{display:flex;gap:12px;margin:20px 0 0;flex-wrap:wrap;max-width:640px}
+.stat{flex:1;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);backdrop-filter:blur(8px);border-radius:16px;padding:10px 18px;min-width:118px}
+.stat b{font-size:24px;display:block;line-height:1.15}
+.stat span{font-size:12.5px;opacity:.92}
+.bar{border-radius:22px;padding:16px 20px}
+.search{flex:1 1 260px;max-width:420px;padding:11px 16px 11px 38px;border-radius:999px;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-3.5-3.5'/%3E%3C/svg%3E") no-repeat 14px center;font-size:15px}
+.side{width:252px;border-radius:20px;padding:14px}
+.side h3{margin-top:14px}.side h3:first-child{margin-top:2px}
+.sideitem{padding:10px 10px;border-radius:12px}
+.quickitem{display:flex;align-items:center;gap:8px;width:100%;text-align:left;background:#f0fdf4;border:1px solid #bbf7d0;padding:9px 10px;border-radius:12px;font-size:14px;color:var(--ink);margin-bottom:6px}
+.quickitem:hover{background:#dcfce7;border-color:#22c55e}
+.quickitem .gname{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.quickitem .sw{font-size:12px;color:#15803d;font-weight:700;flex:none}
+.card{border-radius:20px;padding:18px 18px 14px;overflow:hidden}
+.card::before{height:6px;border-radius:20px 20px 0 0}
+.card.running{border-color:#86efac;box-shadow:0 10px 28px rgba(34,197,94,.16)}
+.card.running:hover{box-shadow:0 16px 36px rgba(34,197,94,.22)}
+.avatar{width:38px;height:38px;border-radius:12px;font-weight:800;font-size:16px}
+.card h3{font-size:17px}
+.statuspill{flex:none;font-size:12px;font-weight:700;padding:3px 11px;border-radius:999px;background:#f1f5f9;color:#64748b}
+.statuspill.on{background:#dcfce7;color:#15803d}
+.statuspill.on::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:#22c55e;margin-right:6px;box-shadow:0 0 0 3px rgba(34,197,94,.25);vertical-align:1px}
+.actions .btn-switch{background:linear-gradient(120deg,#16a34a,#22c55e);color:#fff;font-weight:700;flex:1;box-shadow:0 6px 16px rgba(34,197,94,.35)}
+.actions .btn-switch:hover{transform:translateY(-1px)}
+.grouphead h2{font-size:20px}
+.grouphead{margin:30px 0 6px}
+.focusmode{display:flex;align-items:center;gap:7px;font-size:13.5px;color:var(--ink);cursor:pointer;background:#eef2ff;border:1px solid #c7d2fe;padding:8px 14px;border-radius:999px;white-space:nowrap}
+.focusmode input{accent-color:var(--blue);width:16px;height:16px;cursor:pointer}
 </style></head><body>
-<header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span style="font-size:16px;opacity:.85">v__XPB_VERSION__</span></h1>
-<p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 密码池主密码+动态码加密 · 不联网上报</p></div></header>
+<header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span class="verchip">v__XPB_VERSION__ · 新版试用</span></h1>
+<p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 密码池主密码+动态码加密 · 不联网上报</p>
+<div class="stats">
+<div class="stat"><b id="statTotal">–</b><span>环境总数</span></div>
+<div class="stat"><b id="statRunning">–</b><span>运行中</span></div>
+<div class="stat"><b id="statGroups">–</b><span>分组</span></div>
+<div class="stat"><b id="statAccounts">–</b><span>已记账号</span></div>
+</div></div></header>
 <main class="wrap">
 <div class="bar"><span class="hint" id="browserInfo">正在探测浏览器…</span><span class="grow"></span>
 <input class="search" id="searchBox" placeholder="搜索环境(名称/分组/账号/备注)" oninput="renderProfiles()">
+<label class="focusmode" title="开:启动/切换账号时,其他环境窗口自动最小化,桌面只留当前窗口"><input type="checkbox" id="focusMode" onchange="setFocusMode(this.checked)">专注模式</label>
 <button class="btn-ghost" onclick="showLoginSummary(this)">账号看板</button>
 <button class="btn-ghost" onclick="tileWindows(this)">窗口平铺</button>
 <button class="btn-ghost" onclick="openSettings()">设置</button>
@@ -6558,6 +6655,7 @@ async function api(path,opt={}){opt.headers={...(opt.headers||{}),'X-XPB-Token':
   finally{clearTimeout(timer)}}
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const PALETTE=['#2563eb','#16a34a','#ea580c','#9333ea','#dc2626','#eab308','#92400e','#111827','#64748b'];
+$('focusMode').checked=focusModeOn();
 $('f_colors').innerHTML=PALETTE.map(c=>`<label><input type="radio" name="f_color" value="${c}"><span class="sw" style="background:${c}"></span></label>`).join('');
 async function load(){
   if(loadBusy)return;loadBusy=true;
@@ -6592,6 +6690,10 @@ async function load(){
     $('btnRuleset').disabled=false;$('btnRuleset').textContent='立即更新分流规则集'}
   $('coreInfo').textContent=d.core.found?('已找到核心:'+d.core.type+' · '+d.core.path)
     :'⚠ 还没找到 sing-box/xray 核心,节点链接暂时用不了(手填代理不受影响)';
+  $('statTotal').textContent=profiles.length;
+  $('statRunning').textContent=profiles.filter(p=>p.running).length;
+  $('statGroups').textContent=new Set(profiles.map(p=>p.group||'')).size;
+  $('statAccounts').textContent=profiles.reduce((n,p)=>n+(p.sites||[]).filter(x=>x.account).length,0);
   $('empty').style.display=(profiles.length||$('notesView').style.display!=='none')?'none':'block';
   $('groupList').innerHTML=sortGroups([...new Set(profiles.map(p=>p.group).filter(Boolean))])
     .map(g=>`<option value="${esc(g)}">`).join('');
@@ -6607,12 +6709,12 @@ function renderProfiles(){
   if(!shown.length&&profiles.length){
     $('groups').innerHTML='<div class="empty">没有匹配「'+esc(q)+'」的环境</div>';return}
   const groupCounts={};profiles.forEach(p=>{const g=p.group||'';groupCounts[g]=(groupCounts[g]||0)+1});
-  const cardHtml=p=>`<article class="card" style="--c:${esc(p.color||'#2563eb')}"
+  const cardHtml=p=>`<article class="card ${p.running?'running':''}" style="--c:${esc(p.color||'#2563eb')}"
     ondragover="dragOverProfile(event,'${p.id}')" ondrop="dropProfile(event,'${p.id}')">
     <h3>${groupCounts[p.group||'']>1?`<span class="draghandle" draggable="true" title="拖拽排序(组内)"
       ondragstart="dragStartProfile(event,'${p.id}')"
       ondragend="document.querySelectorAll('.card.dragover,.card.dragging').forEach(el=>el.classList.remove('dragover','dragging'));dragProfileId=null">⠿</span>`:''}<span class="avatar" style="background:${esc(p.color||'#2563eb')}22;color:${esc(p.color||'#2563eb')}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/></svg></span>
-    <span class="pname" title="${esc(p.name)}">${esc(p.name)}</span><span class="grow" style="flex:1"></span>${groupCounts[p.group||'']>1?`<span class="mv" title="上移(组内)" onclick="moveProfile('${p.id}',-1)">▲</span><span class="mv" title="下移(组内)" onclick="moveProfile('${p.id}',1)">▼</span>`:''}<span class="dot ${p.running?'on':''}" title="${p.running?'运行中':'未运行'}"></span></h3>
+    <span class="pname" title="${esc(p.name)}">${esc(p.name)}</span><span class="grow" style="flex:1"></span>${groupCounts[p.group||'']>1?`<span class="mv" title="上移(组内)" onclick="moveProfile('${p.id}',-1)">▲</span><span class="mv" title="下移(组内)" onclick="moveProfile('${p.id}',1)">▼</span>`:''}<span class="statuspill ${p.running?'on':''}">${p.running?'运行中':'未启动'}</span></h3>
     ${(()=>{const manual=(p.sites||[]).filter(s=>s.source!=='import');
       const imported=(p.sites||[]).filter(s=>s.source==='import');
       const row=s=>`<div class="siterow">
@@ -6648,8 +6750,9 @@ function renderProfiles(){
     ${(()=>{const n=(p.nodes||[]).find(x=>x.active);const t=n&&n.last_test;
       return t?`<div class="meta">${t.ok?`测速 ✔ ${t.latency_ms}ms${t.exit_ip?' · 出口 '+esc(t.exit_ip):''}${t.location?'('+esc(t.location)+')':''}`:'测速 ✘ 不通'+(t.error?'('+esc(t.error)+')':'')}${t.at?' · '+new Date(t.at*1000).toLocaleString() :''}</div>`:''})()}
     <div class="actions">
-      ${p.running?`<button class="btn" onclick="act('${p.id}','stop')">关闭窗口</button>`
-                 :`<button class="btn" onclick="act('${p.id}','launch')">启动</button>`}
+      ${p.running?`<button class="btn-switch" onclick="switchTo('${p.id}')" title="把这个窗口拉到前台,其他环境窗口最小化">⇄ 切换到此窗口</button>
+      <button class="btn-ghost" onclick="act('${p.id}','stop')">关闭</button>`
+                 :`<button class="btn" onclick="launchOrSwitch('${p.id}')">启动</button>`}
       ${(p.nodes||[]).length?`<button class="btn-ghost" ${testingIds.has(p.id)?'disabled':''} onclick="testNode('${p.id}',this)">${testingIds.has(p.id)?'测速中…':'测速'}</button>`:''}
       <button class="btn-ghost" onclick="checkIp('${p.id}',this)" title="只打开 IP 检测页核对出口,不打开起始网址">验IP</button>
       <button class="btn-ghost" onclick="openForm('${p.id}')">编辑</button>
@@ -6666,7 +6769,12 @@ function renderProfiles(){
   const allNames=[...new Set(profiles.map(p=>p.group||''))];
   const allOrdered=sortGroups(allNames);
   if(curGroup!==null&&!allOrdered.includes(curGroup))curGroup=null;
-  $('sidebar').innerHTML='<h3>分组</h3>'
+  const runningList=profiles.filter(p=>p.running);
+  $('sidebar').innerHTML=(runningList.length
+    ?'<h3>运行中 · 点一下切换</h3>'+runningList.map(p=>
+      `<button class="quickitem" onclick="switchTo('${p.id}')" title="切换到「${esc(p.name)}」,其他窗口最小化"><span class="run" style="width:8px;height:8px;border-radius:50%;background:#22c55e;flex:none"></span><span class="gname">${esc(p.name)}</span><span class="sw">切换</span></button>`).join('')
+    :'')
+    +'<h3>分组</h3>'
     +`<button class="sideitem ${curGroup===null?'cur':''}" onclick="selectGroup(null)"><span class="gname">全部环境</span>${profiles.some(p=>p.running)?'<span class="run"></span>':''}<span class="cnt">${profiles.length}</span></button>`
     +allOrdered.map((g,gi)=>{const its=profiles.filter(p=>(p.group||'')===g);
       return `<button class="sideitem ${curGroup===g?'cur':''}" draggable="true"
@@ -6690,6 +6798,15 @@ function renderProfiles(){
     return head+(folded?'':'<div class="grid">'+items.map(cardHtml).join('')+'</div>');
   }).join('')||'<div class="empty">这个分组下没有环境</div>';
 }
+function focusModeOn(){return localStorage.getItem('xpb-focus-mode')==='1'}
+function setFocusMode(on){localStorage.setItem('xpb-focus-mode',on?'1':'0');
+  toast(on?'专注模式开:切换账号时其他窗口自动最小化':'专注模式关')}
+async function switchTo(id){
+  try{const d=await api(`/api/profiles/${id}/switch`,{method:'POST'});
+    toast(d.message||'已切换');setTimeout(load,600)}catch(e){toast(e.message)}}
+async function launchOrSwitch(id){
+  if(focusModeOn())return switchTo(id);
+  return act(id,'launch')}
 async function act(id,action){try{await api(`/api/profiles/${id}/${action}`,{method:'POST'});
   toast(action==='launch'?'已启动':'已关闭');setTimeout(load,600)}catch(e){toast(e.message)}}
 async function switchNode(id,nodeId){
