@@ -6492,6 +6492,35 @@ body{background:linear-gradient(180deg,#eef2ff 0,#f5f7ff 320px,#f8faff 100%)}
 .grouphead{margin:30px 0 6px}
 .focusmode{display:flex;align-items:center;gap:7px;font-size:13.5px;color:var(--ink);cursor:pointer;background:#eef2ff;border:1px solid #c7d2fe;padding:8px 14px;border-radius:999px;white-space:nowrap}
 .focusmode input{accent-color:var(--blue);width:16px;height:16px;cursor:pointer}
+
+/* v0.7.0-beta2 账号看板可视化:统计条+域名区块+状态点+点行切换 */
+.board-stats{display:flex;gap:10px;margin:12px 0 4px;flex-wrap:wrap}
+.board-stat{flex:1;min-width:104px;background:#f5f7ff;border:1px solid #e0e7ff;border-radius:14px;padding:8px 14px}
+.board-stat b{font-size:20px;display:block;line-height:1.2;color:var(--deep)}
+.board-stat span{font-size:12px;color:var(--muted)}
+.board-stat.warn{background:#fff7ed;border-color:#fed7aa}
+.board-stat.warn b{color:#c2410c}
+.board-sec{border:1px solid #e5e7eb;border-radius:14px;margin:10px 0;overflow:hidden;background:#fff}
+.board-sec-head{display:flex;align-items:center;gap:8px;background:#f8faff;padding:8px 12px;border-bottom:1px solid #eef1f8}
+.board-sec-head .dom{font-weight:700;font-size:14px;color:var(--deep)}
+.board-sec-head .cnt{font-size:12px;color:var(--muted)}
+.board-sec-head .dupbadge{margin-left:auto}
+.dupbadge{font-size:12px;font-weight:700;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:1px 9px;border-radius:999px;white-space:nowrap}
+.acct-line{display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:13.5px;border-bottom:1px solid #f3f4f6;cursor:pointer}
+.acct-line:last-child{border-bottom:none}
+.acct-line:hover{background:#eef2ff}
+.acct-line .dot{width:8px;height:8px;border-radius:50%;background:#cbd5e1;flex:none}
+.acct-line .dot.on{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.22)}
+.acct-line .acct{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-line.dup{background:#fffafa}
+.acct-line.dup .acct{color:#b91c1c}
+.acct-line .env{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.acct-line .go{margin-left:auto;font-size:12px;color:#15803d;font-weight:700;opacity:0;white-space:nowrap}
+.acct-line:hover .go{opacity:1}
+.board-env-head{display:flex;align-items:center;gap:8px;background:#f8faff;padding:8px 12px;border-bottom:1px solid #eef1f8;cursor:pointer}
+.board-env-head:hover{background:#eef2ff}
+.board-env-head .envname{font-weight:700;font-size:14px}
+.board-cookie{padding:6px 12px;font-size:12.5px;color:var(--muted);border-top:1px dashed #eef1f8}
 </style></head><body>
 <header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span class="verchip">v__XPB_VERSION__ · 新版试用</span></h1>
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 密码池主密码+动态码加密 · 不联网上报</p>
@@ -7639,40 +7668,71 @@ async function showLoginSummary(btn){
     const j=await api('/api/login-summary');
     const rows=j.rows||[];
     const domainOf=u=>{try{return new URL(u.includes('://')?u:'https://'+u).hostname.replace(/^www\./,'');}catch(e){return (u||'').split('/')[0];}};
-    // 以你手动填的网站+账号为主,按域名分类;同一域名+同一账号出现在多个环境=重复,标红
+    // 以你手动填的网站+账号为主,按域名分类;同一域名+同一账号出现在多个环境=重复冲突
     const byDomain={}, seen={};
     rows.forEach(r=>(r.sites||[]).filter(x=>x.source!=='import').forEach(x=>{
       const d=domainOf(x.url); if(!d) return;
       const acct=(x.account||'').trim();
-      (byDomain[d]=byDomain[d]||[]).push({env:r.name,account:acct||'—'});
+      (byDomain[d]=byDomain[d]||[]).push({env:r.name,envId:r.id,running:!!r.running,account:acct||'—'});
       if(acct){ const key=d+'|'+acct.toLowerCase();
-        (seen[key]=seen[key]||[]).push(r.name); }
+        (seen[key]=seen[key]||new Set()).add(r.name); }
     }));
-    const dups=Object.entries(seen).filter(([k,v])=>new Set(v).size>1);
+    const dupKeys=new Set(Object.entries(seen).filter(([k,v])=>v.size>1).map(([k])=>k));
     const domains=Object.keys(byDomain).sort((a,b)=>byDomain[b].length-byDomain[a].length||a.localeCompare(b));
+    const totalAccts=domains.reduce((n,d)=>n+byDomain[d].length,0);
+    const runningEnvs=rows.filter(r=>r.running).length;
+    const statsHtml=`<div class="board-stats">
+      <div class="board-stat"><b>${domains.length}</b><span>域名</span></div>
+      <div class="board-stat"><b>${totalAccts}</b><span>已记账号</span></div>
+      <div class="board-stat${dupKeys.size?' warn':''}"><b>${dupKeys.size}</b><span>重复冲突</span></div>
+      <div class="board-stat"><b>${runningEnvs}</b><span>运行中环境</span></div></div>`;
+    const acctLine=(d,x,showDomain)=>{
+      const key=d+'|'+x.account.toLowerCase();
+      const isDup=dupKeys.has(key);
+      return `<div class="acct-line${isDup?' dup':''}" data-search="${esc((d+' '+x.account+' '+x.env).toLowerCase())}" title="点一下切换到「${esc(x.env)}」窗口" onclick="boardSwitch('${x.envId}',this)">
+        <span class="dot${x.running?' on':''}"></span>${showDomain?`<span class="chip">${esc(d)}</span>`:''}<span class="acct">${esc(x.account)}</span>
+        <span class="env">@ ${esc(x.env)}${x.running?' · 运行中':''}</span>
+        ${isDup?`<span class="dupbadge">重复 ×${seen[key].size}</span>`:''}
+        <span class="go">⇄ 切换</span></div>`;};
     const domHtml=domains.map(d=>{
       const list=byDomain[d].slice().sort((a,b)=>a.account.localeCompare(b.account,'zh',{numeric:true})||a.env.localeCompare(b.env,'zh',{numeric:true}));
-      return `<tr data-domain="${esc(d)}"><td><span class="chip">${esc(d)}</span> <span class="hint">${list.length} 个</span></td><td>${list.map(x=>{
-        const isDup=dups.some(([k])=>k===d+'|'+x.account.toLowerCase());
-        return `<div class="acct-line" data-search="${esc((d+' '+x.account+' '+x.env).toLowerCase())}"><span style="${isDup?'color:#b91c1c;font-weight:600':''}">${esc(x.account)}</span> <span class="hint">@${esc(x.env)}</span></div>`;
-      }).join('')}</td></tr>`;
+      const dupN=list.filter(x=>dupKeys.has(d+'|'+x.account.toLowerCase())).length;
+      return `<section class="board-sec" data-domain="${esc(d)}">
+        <div class="board-sec-head"><span class="dom">${esc(d)}</span><span class="cnt">${list.length} 个账号</span>
+        ${dupN?`<span class="dupbadge">⚠ ${dupN} 处重复</span>`:''}</div>
+        ${list.map(x=>acctLine(d,x)).join('')}</section>`;
     }).join('');
-    const envRows=rows.slice().sort((a,b)=>((b.sites||[]).length-(a.sites||[]).length)||a.name.localeCompare(b.name,'zh'));
-    const envHtml=envRows.map(r=>`<tr data-env="${esc((r.name+' '+(r.group||'')+' '+r.logged_in.join(' ')).toLowerCase())}"><td>${esc(r.name)}${r.group?` <span class="hint">(${esc(r.group)})</span>`:''}${r.running?' <span class="hint">运行中</span>':''}</td><td>${(r.sites||[]).filter(x=>x.source!=='import').map(x=>`<div class="acct-line" data-search="${esc((domainOf(x.url)+' '+(x.account||'').trim()+' '+r.name).toLowerCase())}">${esc(domainOf(x.url))} <span class="hint">${esc((x.account||'').trim())}</span></div>`).join('')||'<span class="hint">未填</span>'}</td><td>${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'<span class="hint">—</span>'}</td></tr>`).join('');
-    const dlg=document.createElement('dialog'); dlg.className='dlg';
-    dlg.innerHTML=`<div class="dlg-head"><b>账号看板</b><input class="search" placeholder="搜索账号/网址/环境" style="margin-left:12px;flex:1" oninput="const q=this.value.trim().toLowerCase();const dlg=this.closest('dialog');dlg.querySelectorAll('.sumtab tbody tr').forEach(tr=>{const whole=!q||(tr.dataset.domain||tr.dataset.env||'').includes(q);let any=false;tr.querySelectorAll('.acct-line').forEach(el=>{const hit=whole||el.dataset.search.includes(q);el.style.display=hit?'':'none';if(hit)any=true;});tr.style.display=(whole||any)?'':'none';});"><span class="hint">以你填的网站+账号为准,按域名分类自动排序;Cookie 登录态作补充核对</span></div>
-    <div style="max-height:65vh;overflow:auto">
-    ${dups.length?`<p style="color:#b91c1c;margin:8px 0">⚠ ${dups.length} 个账号在多个环境重复填了(标红),新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复账号,很好。</p>'}
-    <h4 style="margin:10px 0 4px">按网址分类</h4>
-    <table class="sumtab"><thead><tr><th>网址</th><th>账号 @ 环境</th></tr></thead><tbody>${domHtml||'<tr><td colspan="2">还没填任何网站账号</td></tr>'}</tbody></table>
-    <h4 style="margin:14px 0 4px">按环境</h4>
-    <table class="sumtab"><thead><tr><th>环境</th><th>已填账号</th><th>Cookie 登录态</th></tr></thead><tbody>${envHtml}</tbody></table>
+    const envRows=rows.slice().sort((a,b)=>((b.running-a.running)||((b.sites||[]).length-(a.sites||[]).length)||a.name.localeCompare(b.name,'zh')));
+    const envHtml=envRows.map(r=>{
+      const sites=(r.sites||[]).filter(x=>x.source!=='import');
+      return `<section class="board-sec" data-env="${esc((r.name+' '+(r.group||'')+' '+r.logged_in.join(' ')).toLowerCase())}">
+        <div class="board-env-head" title="点一下切换到「${esc(r.name)}」窗口" onclick="boardSwitch('${r.id}',this)">
+          <span class="dot${r.running?' on':''}" style="width:8px;height:8px;border-radius:50%;background:${r.running?'#22c55e':'#cbd5e1'};flex:none"></span>
+          <span class="envname">${esc(r.name)}</span>
+          ${r.group?`<span class="hint">(${esc(r.group)})</span>`:''}
+          <span class="statuspill${r.running?' on':''}" style="margin-left:auto">${r.running?'运行中':'未启动'}</span></div>
+        ${sites.map(x=>acctLine(domainOf(x.url),{env:r.name,envId:r.id,running:!!r.running,account:(x.account||'').trim()||'—'},true)).join('')||'<div class="acct-line" style="cursor:default"><span class="hint">未填账号</span></div>'}
+        <div class="board-cookie">Cookie 登录态:${r.logged_in.length?r.logged_in.map(x=>`<span class="chip">${esc(x)}</span>`).join(' '):'—'}</div>
+      </section>`;}).join('');
+    const dlg=document.createElement('dialog'); dlg.className='wide';
+    dlg.innerHTML=`<div class="dlg-head" style="display:flex;align-items:center;gap:6px;padding:16px 22px 12px"><b style="font-size:18px;white-space:nowrap">账号看板</b><input class="search" placeholder="搜索账号/网址/环境" style="margin-left:12px;flex:1" oninput="const q=this.value.trim().toLowerCase();const dlg=this.closest('dialog');dlg.querySelectorAll('.board-sec').forEach(sec=>{const whole=!q||(sec.dataset.domain||sec.dataset.env||'').includes(q);let any=false;sec.querySelectorAll('.acct-line').forEach(el=>{const hit=whole||(el.dataset.search||'').includes(q);el.style.display=hit?'':'none';if(hit)any=true;});sec.style.display=(whole||any)?'':'none';});"><span class="hint">点账号行直接切换到对应环境窗口</span></div>
+    <div style="max-height:68vh;overflow:auto;padding:0 22px">
+    ${statsHtml}
+    ${dupKeys.size?`<p style="color:#b91c1c;margin:8px 0">⚠ ${dupKeys.size} 个账号在多个环境重复填了(红底标出),新加环境前先看这里,别重复登录同一账号。</p>`:'<p class="hint" style="margin:8px 0">没有重复账号,很好。</p>'}
+    <h4 style="margin:12px 0 2px">按网址分类</h4>
+    ${domHtml||'<p class="hint">还没填任何网站账号</p>'}
+    <h4 style="margin:16px 0 2px">按环境</h4>
+    ${envHtml}
     </div>
-    <div class="dlg-foot"><button class="btn-ghost" onclick="this.closest('dialog').close()">关闭</button></div>`;
+    <div class="dlg-foot" style="padding:12px 22px"><button class="btn-ghost" onclick="this.closest('dialog').close()">关闭</button></div>`;
     document.body.appendChild(dlg); dlg.showModal();
     dlg.addEventListener('close',()=>dlg.remove());
   }catch(e){ alert('账号看板失败:'+e.message); }
   btn.disabled=false; btn.textContent=old;
+}
+function boardSwitch(id,el){
+  const dlg=el.closest('dialog'); if(dlg)dlg.close();
+  switchTo(id);
 }
 async function shutdownApp(){
   if(!confirm('彻底退出?所有环境窗口、节点核心和管理器都会关闭。\n(升级覆盖新版前请先退出,关页面不算退出)'))return;
