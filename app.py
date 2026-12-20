@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.7.0-beta2"
+VERSION = "0.7.0"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -6459,7 +6459,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 }
 .sumtab{width:100%;border-collapse:collapse;font-size:13.5px}.sumtab th,.sumtab td{text-align:left;padding:7px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top}.chip{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:1px 9px;margin:1px 0;font-size:12.5px}
 
-/* v0.7.0-beta 管理台视觉升级(试用版);beta2 窗口调度改进程匹配 */
+/* v0.7.0 管理台视觉升级;窗口调度按进程匹配 */
 body{background:linear-gradient(180deg,#eef2ff 0,#f5f7ff 320px,#f8faff 100%)}
 .hero{padding:34px 24px 58px}
 .hero h1{font-size:30px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -6493,7 +6493,7 @@ body{background:linear-gradient(180deg,#eef2ff 0,#f5f7ff 320px,#f8faff 100%)}
 .focusmode{display:flex;align-items:center;gap:7px;font-size:13.5px;color:var(--ink);cursor:pointer;background:#eef2ff;border:1px solid #c7d2fe;padding:8px 14px;border-radius:999px;white-space:nowrap}
 .focusmode input{accent-color:var(--blue);width:16px;height:16px;cursor:pointer}
 
-/* v0.7.0-beta2 账号看板可视化:统计条+域名区块+状态点+点行切换 */
+/* v0.7.0 账号看板可视化:统计条+域名区块+状态点+点行切换 */
 .board-stats{display:flex;gap:10px;margin:12px 0 4px;flex-wrap:wrap}
 .board-stat{flex:1;min-width:104px;background:#f5f7ff;border:1px solid #e0e7ff;border-radius:14px;padding:8px 14px}
 .board-stat b{font-size:20px;display:block;line-height:1.2;color:var(--deep)}
@@ -6522,7 +6522,7 @@ body{background:linear-gradient(180deg,#eef2ff 0,#f5f7ff 320px,#f8faff 100%)}
 .board-env-head .envname{font-weight:700;font-size:14px}
 .board-cookie{padding:6px 12px;font-size:12.5px;color:var(--muted);border-top:1px dashed #eef1f8}
 </style></head><body>
-<header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span class="verchip">v__XPB_VERSION__ · 新版试用</span></h1>
+<header class="hero"><button class="btn-exit-top" onclick="shutdownApp()" title="彻底退出:关所有环境窗口、节点核心和管理器">退出</button><div><h1>小葭多账号隔离浏览器 <span class="verchip">v__XPB_VERSION__</span></h1>
 <p>每个环境一个独立 Chrome 配置目录,账号互不串味 · 数据只在本机 · 密码池主密码+动态码加密 · 不联网上报</p>
 <div class="stats">
 <div class="stat"><b id="statTotal">–</b><span>环境总数</span></div>

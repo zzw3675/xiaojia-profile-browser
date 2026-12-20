@@ -1111,7 +1111,7 @@ def unit_tests():
         for x, y, w, h in rects:
             assert 0 <= x and 0 <= y and x + w <= 1920 and y + h <= 1040
     assert app.tile_rects(0, (0, 0, 100, 100)) == []
-    # v0.7.0-beta2:窗口按进程归属匹配——标题没标记也能认领(打桩验证)
+    # v0.7.0:窗口按进程归属匹配——标题没标记也能认领(打桩验证)
     _wins = [
         {"hwnd": 11, "title": "新标签页", "pid": 100,
          "cls": "Chrome_WidgetWin_1"},
@@ -1927,14 +1927,14 @@ def main():
         assert tile["ok"] and tile["tiled"] == [], tile
         foc = call("POST", f"/api/profiles/{a1['id']}/focus")
         assert foc["ok"] and foc["focused"] is False, foc
-        # v0.7.0-beta:切换接口存在性由单测覆盖(集成里启动真浏览器不可控)
+        # v0.7.0:切换接口存在性由单测覆盖(集成里启动真浏览器不可控)
         for x in call("GET", "/api/profiles")["profiles"]:
             call("DELETE", f"/api/profiles/{x['id']}?wipe=1")
         # ---- v0.5.1:版本号显示 + 彻底退出
-        assert call("GET", "/api/health")["version"] == "0.7.0-beta2"
+        assert call("GET", "/api/health")["version"] == "0.7.0"
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=5) as r:
             index = r.read().decode("utf-8")
-        assert "v0.7.0-beta2" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
+        assert "v0.7.0" in index and "shutdownApp" in index, "界面没显示版本号/退出按钮"
         assert "正在彻底退出" in index and "/api/health" in index, "退出应等后端真退了才报已退出"
         # ---- v0.5.3:弹窗加宽/可拖动/界面优化标记
         for mark in ('class="wide"', 'class="mid"', "dlg-head", "dlg-x",
