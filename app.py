@@ -56,7 +56,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 APP_NAME = "小葭多账号隔离浏览器"
-VERSION = "0.7.0-beta"
+VERSION = "0.7.0-beta2"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XPB_PORT", "18765"))
 
@@ -1175,6 +1175,54 @@ def install_shortcut():
     if not created:
         raise RuntimeError("创建快捷方式失败,请双击包里的 install_shortcut.bat 试试")
     return created
+
+
+def ensure_shortcut():
+    """启动时静默确保桌面/开始菜单有快捷方式(仅 Windows)。
+
+    已有且指向当前目录 start_windows.bat 的不重复建;缺失或指向
+    旧目录(覆盖升级换了文件夹)的自动补建/修正。返回新建的路径
+    列表;非 Windows 或设了 XPB_NO_SHORTCUT=1 时直接返回 []。
+    失败静默,不挡启动。
+    """
+    if not sys.platform.startswith("win"):
+        return []
+    if os.environ.get("XPB_NO_SHORTCUT") == "1":
+        return []
+    try:
+        out = _run_powershell(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+            "$dir=$env:XPB_DIR.TrimEnd('\\');"
+            "$target=Join-Path $dir 'start_windows.bat';"
+            "$name=-join (@(0x5C0F,0x846D,0x591A,0x8D26,0x53F7,0x9694,"
+            "0x79BB,0x6D4F,0x89C8,0x5668) | ForEach-Object { [char]$_ });"
+            "$ws=New-Object -ComObject WScript.Shell;"
+            "foreach($t in @([Environment]::GetFolderPath('Programs'),"
+            "[Environment]::GetFolderPath('Desktop'))){"
+            "$lnk=Join-Path $t ($name+'.lnk');"
+            "$cur='';if(Test-Path $lnk){"
+            "$cur=$ws.CreateShortcut($lnk).TargetPath};"
+            "if($cur -and ($cur.TrimEnd('\\') -ieq $target)){continue};"
+            "$s=$ws.CreateShortcut($lnk);"
+            "$s.TargetPath=$target;"
+            "$s.WorkingDirectory=$dir;"
+            "$s.IconLocation=(Join-Path $dir 'icon.ico')+',0';"
+            "$s.WindowStyle=7;"
+            "$s.Description='Xiaojia Profile Browser';"
+            "$s.Save();Write-Output $lnk}",
+            {"XPB_DIR": str(BASE_DIR)}, timeout=30)
+    except Exception:
+        return []
+    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+
+def ensure_shortcut_async():
+    """后台线程跑 ensure_shortcut,建好了在控制台留一行,不弹窗。"""
+    def _run():
+        created = ensure_shortcut()
+        if created:
+            print("已自动创建快捷方式:" + ";".join(created))
+    threading.Thread(target=_run, daemon=True).start()
 
 
 # ---------------------------------------------------------------- 节点链接解析
@@ -5176,7 +5224,8 @@ def watch_subscription_refresh(stop_event=None):
 
 
 # ---------------------------------------------------------------- 窗口平铺/聚焦(v0.5.0)
-# 按标题里的「[环境名]」标记找各环境浏览器窗口(标题注入 v0.2.4 已有)。
+# 窗口按进程归属匹配(browser 主进程 PID / user-data-dir 扫描),
+# 标题标记 [环境名] 只作兜底(标记只注入普通网页,内部页没有)。
 # Windows 用 Win32 API;Linux 有 wmctrl 时尽力;macOS 暂不支持(注明)。
 
 def tile_rects(n, work):
@@ -5200,7 +5249,13 @@ def tile_rects(n, work):
 
 
 def _win_list_windows():
-    """[(hwnd, 标题)] 可见顶层窗口;非 Windows 返回 []。"""
+    """[{hwnd,title,pid,cls}] 可见顶层窗口;非 Windows 返回 []。
+
+    pid 是窗口所属进程(Chrome 窗口属于 browser 主进程),cls 是窗口
+    类名(Chrome/Edge 主窗口 Chrome_WidgetWin_1)。窗口匹配优先靠
+    pid 归属,标题标记只作兜底——标记只注入普通网页,新标签页/
+    chrome:// 内部页/没打开网页时标题里根本没有标记。
+    """
     if not sys.platform.startswith("win"):
         return []
     user32 = ctypes.windll.user32
@@ -5211,10 +5266,17 @@ def _win_list_windows():
     def cb(hwnd, _):
         if user32.IsWindowVisible(hwnd):
             length = user32.GetWindowTextLengthW(hwnd)
+            title = ""
             if length:
                 buf = ctypes.create_unicode_buffer(length + 1)
                 user32.GetWindowTextW(hwnd, buf, length + 1)
-                out.append((hwnd, buf.value))
+                title = buf.value
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 256)
+            out.append({"hwnd": hwnd, "title": title,
+                        "pid": int(pid.value), "cls": cls_buf.value})
         return True
     user32.EnumWindows(WNDENUMPROC(cb), 0)
     return out
@@ -5233,26 +5295,157 @@ def _win_work_area():
     return (0, 0, 1920, 1040)
 
 
-def _find_profile_window(profile, windows=None):
-    """按标题标记找环境窗口 hwnd(Windows)或窗口 id(Linux wmctrl)。"""
-    marker = f"[{profile.get('name', '')}]"
+def _win_process_tree_pids(root_pid):
+    """root_pid 及其全部子孙进程 PID 集合(Toolhelp32 快照)。"""
+    if not sys.platform.startswith("win") or not root_pid:
+        return set()
+    kernel32 = ctypes.windll.kernel32
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", ctypes.c_ulong),
+                    ("cntUsage", ctypes.c_ulong),
+                    ("th32ProcessID", ctypes.c_ulong),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", ctypes.c_ulong),
+                    ("cntThreads", ctypes.c_ulong),
+                    ("th32ParentProcessID", ctypes.c_ulong),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", ctypes.c_ulong),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap in (0, -1):
+        return {int(root_pid)}
+    children = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            children.setdefault(int(entry.th32ParentProcessID),
+                                []).append(int(entry.th32ProcessID))
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+    out, stack = set(), [int(root_pid)]
+    while stack:
+        pid = stack.pop()
+        if pid not in out:
+            out.add(pid)
+            stack.extend(children.get(pid, []))
+    return out
+
+
+_scan_cache = {"at": 0.0, "map": {}}
+
+
+def _scan_profile_main_pids():
+    """扫系统进程,按命令行 --user-data-dir 认领各环境 browser 主进程。
+
+    管理器重启/覆盖升级后 _running 是空的,旧窗口靠这一步认回来;
+    只认主进程(命令行不带 --type=),子进程不算。结果缓存 3 秒,
+    一次切换里多个环境共用一次扫描。
+    """
+    now = time.time()
+    if now - _scan_cache["at"] < 3:
+        return _scan_cache["map"]
+    result = {}
     if sys.platform.startswith("win"):
-        for hwnd, title in (windows if windows is not None
-                            else _win_list_windows()):
-            if marker in title:
-                return hwnd
-        return None
+        try:
+            kwargs = {"stdout": subprocess.PIPE,
+                      "stderr": subprocess.DEVNULL, "timeout": 8}
+            kwargs["creationflags"] = getattr(subprocess,
+                                              "CREATE_NO_WINDOW", 0)
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'"
+                 " OR Name='msedge.exe'\" | Select-Object ProcessId,"
+                 "CommandLine | ConvertTo-Json -Compress"], **kwargs)
+            procs = json.loads(r.stdout.decode("utf-8", "replace") or "[]")
+            if isinstance(procs, dict):
+                procs = [procs]
+            root = _norm_win_path(PROFILES_ROOT)
+            for proc in procs:
+                cmd = _norm_win_path(proc.get("CommandLine"))
+                if "--type=" in cmd:
+                    continue
+                m = re.search(r"--user-data-dir=\"?([^\" ]+)", cmd)
+                if not m:
+                    continue
+                udd = m.group(1).rstrip("\\")
+                if _path_under(udd, root) and udd != root:
+                    profile_id = udd[len(root) + 1:].split("\\")[0]
+                    try:
+                        result.setdefault(profile_id, set()).add(
+                            int(proc.get("ProcessId") or 0))
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            result = {}
+    _scan_cache.update(at=now, map=result)
+    return result
+
+
+def _profile_browser_pids(profile):
+    """环境 browser 主进程 PID 集合:启动记录的进程树 ∪ 按
+    user-data-dir 扫描认领(覆盖管理器重启后旧窗口还在的情况)。"""
+    pids = set()
+    entry = _running.get(profile.get("id"))
+    if entry and entry.get("proc") is not None:
+        try:
+            if entry["proc"].poll() is None:
+                pids |= _win_process_tree_pids(entry["proc"].pid)
+        except Exception:
+            pass
+    scanned = _scan_profile_main_pids()
+    pids |= scanned.get(profile.get("id"), set())
+    pids |= scanned.get(str(profile.get("id") or "").lower(), set())
+    return {p for p in pids if p}
+
+
+def _match_profile_windows(profile, windows, pids=None):
+    """从窗口清单里挑属于该环境的窗口 hwnd 列表(Z 序,靠前在前)。
+
+    优先进程归属:窗口 pid 在环境进程集合里且是浏览器主窗口类;
+    一个都匹配不到时才用标题标记 [环境名] 兜底。纯函数便于自检:
+    windows 是 [{hwnd,title,pid,cls}],pids 可显式传入打桩。
+    """
+    if pids is None:
+        pids = _profile_browser_pids(profile)
+    by_pid = [w["hwnd"] for w in windows
+              if w.get("pid") in pids
+              and w.get("cls") in ("Chrome_WidgetWin_1", "")]
+    if by_pid:
+        return by_pid
+    marker = f"[{profile.get('name', '')}]"
+    return [w["hwnd"] for w in windows if marker in (w.get("title") or "")]
+
+
+def _find_profile_windows(profile, windows=None):
+    """该环境全部窗口 hwnd(Windows)或窗口 id 列表(Linux wmctrl)。"""
+    if sys.platform.startswith("win"):
+        return _match_profile_windows(
+            profile, windows if windows is not None else _win_list_windows())
+    marker = f"[{profile.get('name', '')}]"
     if shutil.which("wmctrl"):
         try:
             out = subprocess.run(["wmctrl", "-l"], capture_output=True,
                                  text=True, timeout=3).stdout
+            found = []
             for line in out.splitlines():
                 parts = line.split(None, 3)
                 if len(parts) == 4 and marker in parts[3]:
-                    return parts[0]
+                    found.append(parts[0])
+            return found
         except Exception:
             pass
-    return None
+    return []
+
+
+def _find_profile_window(profile, windows=None):
+    """该环境最靠前的窗口,没有返回 None。"""
+    found = _find_profile_windows(profile, windows)
+    return found[0] if found else None
 
 
 def tile_windows(store):
@@ -5268,8 +5461,8 @@ def tile_windows(store):
         hwnd = _find_profile_window(p, windows)
         (found if hwnd else missed).append((p, hwnd) if hwnd else p)
     if not found:
-        raise RuntimeError("没找到环境窗口(标题标记要在打开网页后才出现,"
-                           "先在每个窗口打开任意网页再平铺)")
+        raise RuntimeError("没找到环境窗口(进程和标题标记都没匹配上,"
+                           "确认环境窗口还开着再平铺)")
     if sys.platform.startswith("win"):
         user32 = ctypes.windll.user32
         rects = tile_rects(len(found), _win_work_area())
@@ -5295,13 +5488,16 @@ def tile_windows(store):
     return {"tiled": [p["name"] for p, _ in found],
             "missed": [p["name"] for p in missed],
             "message": f"已平铺 {len(found)} 个窗口" +
-                       (f",{len(missed)} 个没找到(先打开任意网页)" if missed else "")}
+                       (f",{len(missed)} 个没找到窗口" if missed else "")}
 
 
 def _minimize_window(hwnd):
-    """最小化一个环境窗口。Windows SW_MINIMIZE / Linux wmctrl hidden。"""
+    """最小化一个环境窗口,返回是否真的最小化了(查 IsIconic,
+    ShowWindow 返回值是之前的状态,不能当成功标志)。"""
     if sys.platform.startswith("win"):
-        return bool(ctypes.windll.user32.ShowWindow(hwnd, 6))
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        return bool(user32.IsIconic(hwnd))
     if shutil.which("wmctrl"):
         subprocess.run(["wmctrl", "-i", "-r", str(hwnd),
                         "-b", "add,hidden"], timeout=3)
@@ -5309,61 +5505,116 @@ def _minimize_window(hwnd):
     return False
 
 
-def switch_profile_window(store, profile):
-    """一键切换:目标环境窗口拉到前台,其他运行中环境窗口最小化。
+def _win_force_foreground(hwnd):
+    """把窗口真拉到前台,成功返回 True。
 
-    未运行则先启动,后台等窗口出现后再聚焦+最小化其他。
-    返回 {focused, minimized:[名], launched, message}。macOS 无窗口
-    调度能力时优雅降级:只启动/提示,不报错。
+    后端进程不是前台进程,裸 SetForegroundWindow 会被系统拒绝
+    (只闪任务栏)——先 AttachThreadInput 借前台线程的输入队列,
+    再 SetForegroundWindow/BringWindowToTop;还不行用最小化→还原
+    兜底。最后以 GetForegroundWindow 核对,不假报成功。
     """
-    others = [p for p in store["profiles"]
-              if p["id"] != profile["id"] and is_running(p["id"])]
-    if not is_running(profile["id"]):
-        launch_profile(store, profile)
-        def _later():
-            for _ in range(20):
-                time.sleep(0.5)
-                if focus_profile_window(profile):
-                    break
-            for p in others:
-                hwnd = _find_profile_window(p)
-                if hwnd:
-                    _minimize_window(hwnd)
-        threading.Thread(target=_later, daemon=True).start()
-        return {"focused": False, "launched": True,
-                "minimized": [p["name"] for p in others],
-                "message": f"已启动「{profile['name']}」,其他窗口将最小化"}
-    windows = _win_list_windows() if sys.platform.startswith("win") else None
-    minimized = []
-    for p in others:
-        hwnd = _find_profile_window(p, windows)
-        if hwnd and _minimize_window(hwnd):
-            minimized.append(p["name"])
-    focused = focus_profile_window(profile)
-    if sys.platform == "darwin":
-        msg = f"「{profile['name']}」已在运行(macOS 不支持窗口调度,请手动切换)"
-    elif focused:
-        msg = f"已切到「{profile['name']}」" + (
-            f",最小化了 {len(minimized)} 个其他窗口" if minimized else "")
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
     else:
-        msg = f"「{profile['name']}」已在运行(窗口还没找到,先打开任意网页)"
-    return {"focused": focused, "launched": False,
-            "minimized": minimized, "message": msg}
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+    fg = user32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    # 兜底:最小化再还原,系统会把还原的窗口给前台
+    user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return user32.GetForegroundWindow() == hwnd
 
 
-def focus_profile_window(profile):
-    """把环境窗口带到前台(快捷键在已运行时用)。成功返回 True。"""
-    hwnd = _find_profile_window(profile)
+def focus_profile_window(profile, windows=None):
+    """把环境窗口带到前台。成功返回 True,找不到/拉不动返回 False。"""
+    hwnd = _find_profile_window(profile, windows)
     if not hwnd:
         return False
     if sys.platform.startswith("win"):
-        user32 = ctypes.windll.user32
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        return bool(user32.SetForegroundWindow(hwnd))
+        return _win_force_foreground(hwnd)
     if shutil.which("wmctrl"):
-        subprocess.run(["wmctrl", "-i", "-a", hwnd], timeout=3)
+        subprocess.run(["wmctrl", "-i", "-a", str(hwnd)], timeout=3)
         return True
     return False
+
+
+def switch_profile_window(store, profile):
+    """一键切换:目标环境窗口拉到前台,其他环境窗口全部最小化。
+
+    窗口按进程归属匹配(标题标记兜底),管理器重启后旧窗口也能
+    认回来——目标有旧窗口就直接切,不重复启动。未运行才启动,
+    后台等窗口出现后再聚焦+最小化其他。结果如实回报:没找到
+    窗口就明说没切过去,不假装成功。macOS 优雅降级只提示。
+    返回 {focused, minimized:[名], missed:[名], launched, message}。
+    """
+    windows = _win_list_windows() if sys.platform.startswith("win") else None
+    target_windows = _find_profile_windows(profile, windows)
+    others = []
+    for p in store["profiles"]:
+        if p["id"] == profile["id"]:
+            continue
+        hwnds = _find_profile_windows(p, windows)
+        if hwnds or is_running(p["id"]):
+            others.append((p, hwnds))
+    if not target_windows and not is_running(profile["id"]):
+        launch_profile(store, profile)
+        other_ids = [(p, [h for h in hwnds]) for p, hwnds in others]
+
+        def _later():
+            for _ in range(30):
+                time.sleep(0.5)
+                if focus_profile_window(profile):
+                    break
+            for p, _hwnds in other_ids:
+                for hwnd in _find_profile_windows(p):
+                    _minimize_window(hwnd)
+            focus_profile_window(profile)
+        threading.Thread(target=_later, daemon=True).start()
+        return {"focused": False, "launched": True, "minimized": [],
+                "missed": [],
+                "message": f"已启动「{profile['name']}」,窗口出现后自动"
+                           "切过去并最小化其他窗口"}
+    minimized, missed = [], []
+    for p, hwnds in others:
+        if hwnds and all(_minimize_window(h) for h in hwnds):
+            minimized.append(p["name"])
+        elif hwnds:
+            missed.append(p["name"])
+        else:
+            missed.append(p["name"])
+    focused = focus_profile_window(profile, windows)
+    if sys.platform == "darwin":
+        msg = f"「{profile['name']}」已在运行(macOS 不支持窗口调度,请手动切换)"
+    elif focused:
+        msg = f"已切到「{profile['name']}」"
+        if minimized:
+            msg += f",最小化了 {len(minimized)} 个其他窗口"
+        if missed:
+            msg += f";{'、'.join(missed)} 的窗口没找到,没最小化"
+    elif not target_windows:
+        msg = (f"没找到「{profile['name']}」的窗口(进程和标题都没匹配上),"
+               "没切过去;确认窗口还开着,或关掉环境重新启动再试")
+    else:
+        msg = f"找到「{profile['name']}」的窗口但没能拉到前台,请手动点一下任务栏"
+    return {"focused": focused, "launched": False,
+            "minimized": minimized, "missed": missed, "message": msg}
 
 
 # ---------------------------------------------------------------- 快捷键(v0.5.0)
@@ -6208,7 +6459,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:0 24px 40px;l
 }
 .sumtab{width:100%;border-collapse:collapse;font-size:13.5px}.sumtab th,.sumtab td{text-align:left;padding:7px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top}.chip{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:999px;padding:1px 9px;margin:1px 0;font-size:12.5px}
 
-/* v0.7.0-beta 管理台视觉升级(试用版) */
+/* v0.7.0-beta 管理台视觉升级(试用版);beta2 窗口调度改进程匹配 */
 body{background:linear-gradient(180deg,#eef2ff 0,#f5f7ff 320px,#f8faff 100%)}
 .hero{padding:34px 24px 58px}
 .hero h1{font-size:30px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -7518,6 +7769,7 @@ def main():
     except Exception:
         pass
     threading.Thread(target=watch_global_hotkeys, daemon=True).start()
+    ensure_shortcut_async()  # 桌面/开始菜单没快捷方式就静默补建
     url = f"http://{HOST}:{PORT}/"
     print(f"{APP_NAME} v{VERSION} 已启动:{url}")
     print("退出请点管理页工具栏「退出」(或双击 stop_windows.bat),只关页面/黑窗口后台还在。数据目录:", DATA_DIR)
